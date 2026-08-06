@@ -1,0 +1,828 @@
+# Bug log
+
+Every bug found in this prototype gets an entry here: when it was found, what
+it was, how it was fixed, and when the fix landed. This file is append-only
+going forward — new bugs get a new entry with the same structure, never
+edited into an existing one.
+
+Template for new entries:
+
+```
+## BUG-XXX: <title>
+
+- **Found:** <timestamp> — <how it was discovered>
+- **Severity:** <low|medium|high>
+
+### Description
+<what's actually wrong, with concrete evidence - trace file names/paths,
+exact quotes, reproduction steps>
+
+### Fix
+- **Fixed:** <timestamp>
+- **Change:** <what changed, file:line references>
+- **Regression test:** <test name/path>
+- **Verified:** <how - e.g. "48/48 suite passing on a fresh seeded DB">
+```
+
+---
+
+## BUG-001: `finish` can narrate success for a mutation that was never retried
+
+- **Found:** 2026-08-02, ~12:05–12:08 CEST — during manual testing via the console
+- **Severity:** High (silently misleads the user about real leave-request state)
+
+### Description
+User asked the agent to cancel several leave requests in one task. The
+model cancelled request #2 successfully, had cancellation of request #3
+denied by the human confirmation gate, asked its own follow-up confirmation
+question, got "yes" — but never actually retried `cancel_leave` on #3. It
+then called `finish` claiming: *"Leave Request #3 has been cancelled after
+confirmation."* The real database still showed #3 as `pending`. The model's
+own narration was the only place this "success" existed.
+
+### Fix
+- **Fixed:** 2026-08-02, ~12:10 CEST (implemented and verified before the
+  "restart agent orchestrator with the ledger fix" step)
+- **Change:** [`agent/loop.py`](agent/loop.py) — every `apply_leave` /
+  `cancel_leave` attempt is now recorded from its *actual tool result*
+  (`_record_mutation`, never from what the model claims) into
+  `self.mutation_log`. `_finish()` appends this as a deterministic
+  "Verified outcome" ledger to whatever the model writes, so a false claim
+  is still shown but can no longer be the last word.
+- **Regression test:**
+  [`tests/test_agent_loop.py::test_ledger_corrects_a_false_finish_summary`](tests/test_agent_loop.py)
+  — reproduces the exact scenario (cancel one, deny the second, model asks
+  again and gets "yes" but never retries, then lies in `finish`) and asserts
+  both the ledger correction and the real database state.
+- **Verified:** Full suite passing (43/43 at the time); test rerun 4x
+  back-to-back against the live dev DB with no reset in between to rule out
+  flakiness.
+
+---
+
+## BUG-002: `finish` could be called as a run's very first action, with nothing checked and nothing done
+
+- **Found:** 2026-08-02, ~17:35–17:37 CEST — during a second round of manual
+  testing via the console (traces
+  [`f0683f6ab638.jsonl`](traces/f0683f6ab638.jsonl) and
+  [`3df66306b5dd.jsonl`](traces/3df66306b5dd.jsonl), discovered by
+  systematically re-reading every trace file from that session)
+- **Severity:** High — a strictly worse variant of BUG-001
+
+### Description
+Two runs consisted of exactly one event: the model calling `finish`
+immediately, with zero prior tool calls of any kind.
+`f0683f6ab638.jsonl` claimed *"Your leave request has been cancelled
+successfully"* without ever calling `read_leave_requests` or `cancel_leave`.
+`3df66306b5dd.jsonl` claimed *"Task completed."* the same way. The BUG-001
+ledger fix could not catch this: the ledger only corrects a claim against a
+tool result that was actually *attempted* — with zero tool calls,
+`mutation_log` stays empty and there is nothing to contradict the
+fabrication, so it passed straight through untouched.
+
+### Fix
+- **Fixed:** 2026-08-02, 17:45 CEST
+- **Change:** [`agent/loop.py`](agent/loop.py) (`run()`, around the
+  `if name == "finish":` branch) — `finish` is now rejected with a tool
+  error ("check real state first ... or ask_user, then finish") unless at
+  least one other tool (a read, `ask_user`, or a mutation) has already
+  executed in this run, tracked via a new `any_tool_executed` flag. The
+  rejection reuses the existing `retry_counts` / `max_retries` machinery, so
+  a model that keeps trying to shortcut still terminates cleanly via the
+  existing give-up path rather than looping forever.
+- **Regression tests:**
+  [`tests/test_agent_loop.py::test_finish_rejected_as_first_action_with_no_prior_tool_call`](tests/test_agent_loop.py) —
+  scripts a first-move `finish` with a fabricated claim, asserts it's
+  rejected and the fabricated text never becomes the run's actual output,
+  and that a real tool call afterward unblocks a legitimate `finish`.
+  [`tests/test_agent_loop.py::test_repeated_first_move_finish_gives_up_cleanly`](tests/test_agent_loop.py) —
+  a model that never stops trying still ends via the retry budget.
+- **Verified:** Full suite (48/48, including the 4 new tests for BUG-002/003)
+  passing on a freshly reseeded database.
+
+---
+
+## BUG-003: a plain-text reply with no tool call silently ends the task, dropping the model's own question
+
+- **Found:** 2026-08-02, ~17:33–17:36 CEST — same testing round as BUG-002
+  (traces [`264936f501f0.jsonl`](traces/264936f501f0.jsonl),
+  [`192483a852aa.jsonl`](traces/192483a852aa.jsonl),
+  [`4ad9528420f5.jsonl`](traces/4ad9528420f5.jsonl))
+- **Severity:** Medium — a conversational-continuity gap, not a data-safety issue
+
+### Description
+Three runs show the model asking a clarifying or confirming question in
+plain prose (e.g. *"Do you want to cancel the approved Annual Leave request
+from June 18 to June 22, 2026?"*) instead of calling the `ask_user` tool.
+`agent/loop.py`'s `run()` treated any assistant turn with no `tool_calls` as
+a final answer, ending the run immediately. Confirmed architecturally: each
+incoming task message starts a brand-new `loop.run()`
+([`agent/server.py:122`](agent/server.py)) with `messages` rebuilt from
+scratch ([`agent/loop.py`](agent/loop.py), top of `run()`) — so a human's
+reply to one of these "questions" started an entirely new run with no
+memory of having asked it, rather than continuing the same exchange.
+
+### Fix
+- **Fixed:** 2026-08-02, 17:45 CEST
+- **Change:** [`agent/loop.py`](agent/loop.py) (`run()`, the
+  `if not tool_calls:` branch) — the first time a turn produces no tool
+  call, the loop now appends a one-time nudge ("you must respond with a
+  tool call... call ask_user... or call finish...") and continues the same
+  run instead of ending it, tracked via `nudged_for_tool_choice`. Only if
+  the model *still* doesn't call a tool after that one nudge does the run
+  end as before — this bounds the fix to at most one extra LLM turn and
+  never affects a model that already calls tools correctly.
+- **Regression tests:**
+  [`tests/test_agent_loop.py::test_bare_text_reply_is_nudged_before_ending_the_run`](tests/test_agent_loop.py) —
+  scripts a bare-text question, asserts the run continues, the nudge appears
+  in the transcript, and a proper `ask_user` call afterward reaches a real
+  `finish`.
+  [`tests/test_agent_loop.py::test_bare_text_still_ends_run_if_model_ignores_the_nudge`](tests/test_agent_loop.py) —
+  a model that ignores the nudge twice still terminates on the second bare
+  reply, matching the pre-fix fallback behavior.
+- **Verified:** Full suite (48/48) passing on a freshly reseeded database.
+
+### BUG-004 (follow-up, found live-testing the BUG-003 fix): the nudge fired but was invisible in the trace
+
+- **Found:** 2026-08-02, 20:48–20:50 CEST — live end-to-end verification of
+  BUG-002/003 against the real LM Studio model, run in the console
+  (traces [`86c8fe5864ad.jsonl`](traces/86c8fe5864ad.jsonl) and
+  [`8b8308a24454.jsonl`](traces/8b8308a24454.jsonl))
+- **Severity:** Low (observability only — the fix itself worked correctly)
+
+#### Description
+Asked the live agent "Cancel my leave" (deliberately ambiguous). It properly
+called `ask_user`, then `read_leave_requests`, then hit a bare-text turn —
+exactly the case the nudge exists for. Reconstructing the trace event
+sequence turn-by-turn showed the run correctly *did not* end there (the
+nudge's step is invisible by design — it only appends a message and
+`continue`s, with no `emitter.emit` call), and the very next model turn was
+a real tool call, proving the nudge worked. But because nothing about the
+nudge is logged, confirming this required manually counting LLM turns
+against `any_tool_executed`/`nudged_for_tool_choice` state instead of just
+reading the trace — a real, avoidable gap. (Separately, the model *did*
+eventually hit its one-nudge limit on a later bare-text repeat, and the run
+correctly ended per the bounded fallback in
+[`8b8308a24454.jsonl`](traces/8b8308a24454.jsonl); the human's next reply
+then started a fresh run with no memory of the prior exchange — a real, but
+separately-scoped, cross-run continuity limitation, not something BUG-003
+was meant to solve.)
+
+#### Fix
+- **Fixed:** 2026-08-02, 20:57 CEST
+- **Change:** [`agent/loop.py`](agent/loop.py) — the nudge branch now emits
+  a `RETRY` event (`tool: "(no tool call)"`) before appending the nudge
+  message, so it shows up in the trace exactly like every other correction
+  event instead of only being inferable from turn-counting.
+- **Verified:** Full suite (48/48) re-passing after the change, on a freshly
+  reseeded database.
+
+---
+
+## BUG-005: `apply_leave` had no confirmation gate — a vague request submitted a full 5-day booking with no leave type or reason ever confirmed
+
+- **Found:** 2026-08-04, ~14:42 CEST — manual testing via the console
+  (trace [`b0e2608a6915.jsonl`](traces/b0e2608a6915.jsonl))
+- **Severity:** High — a real, binding leave request submitted with zero
+  human confirmation
+
+### Description
+Asked the live agent *"I need to apply leaves next week."* Trace:
+```
+[5] read_holidays()
+[7] apply_leave({"leave_type": "ANNUAL", "start": "2026-08-10", "end": "2026-08-14"})
+[8] → ok, request #8, 5 days, pending
+[9] finish("...5-day Annual Leave...")
+```
+No `ask_user` call anywhere. Two compounding causes, both confirmed against
+the code:
+1. [`prompt.py`](agent/prompt.py)'s precomputed `next week=` date anchor
+   handed the model a fully-resolved 7-day range as if it were an
+   unambiguous fact, so "next week" (which doesn't say how many days) was
+   silently resolved to the whole work week.
+2. Unlike `cancel_leave`, `apply_leave` had **no confirmation gate at all**
+   in [`loop.py`](agent/loop.py)'s `_dispatch` — it was dispatched straight
+   through. The only thing telling the model to check first was system
+   prompt rule #4 ("ask if ambiguous"), a request the model didn't follow,
+   with nothing in code to back it up. Leave type and reason were never
+   asked about either — the model defaulted to `ANNUAL` with no reason.
+
+### Fix
+- **Fixed:** 2026-08-04, 15:09 CEST
+- **Change:**
+  - [`loop.py`](agent/loop.py) `_dispatch` — `apply_leave` now has a hard,
+    unconditional confirmation gate mirroring `cancel_leave`'s exactly. The
+    confirmation states the leave type, an accurate **working-day count**
+    computed with the real `calculate_working_days` function imported
+    directly from [`lms/app/services/leave_service.py`](lms/app/services/leave_service.py)
+    (holidays fetched live via `read_holidays`, so it can never drift from
+    what the server will actually compute), the dates, half-day flag if
+    set, and the reason (or "no reason given"). Only an explicit yes
+    proceeds to the real submission.
+  - [`loop.py`](agent/loop.py) `_record_mutation` — fixed the `apply_leave`
+    failure branch to check `result["message"]` (what a denied confirmation
+    returns) before falling back to `"unknown error"`, matching the same
+    fix already applied to `cancel_leave`'s branch.
+  - [`prompt.py`](agent/prompt.py) — new rule #8: ask via `ask_user` for any
+    of {dates, leave type, reason} the user's request left unspecified,
+    rather than guessing.
+  - [`tool_schemas.py`](agent/tool_schemas.py) — `apply_leave`'s description
+    now states the orchestrator always confirms before submitting, so the
+    model doesn't need to (redundantly) ask for that confirmation itself.
+- **Regression tests:**
+  [`tests/test_agent_loop.py::test_apply_leave_confirmation_shows_accurate_working_day_preview`](tests/test_agent_loop.py) —
+  asserts the gate fires, the confirmation's day count matches an
+  independently-computed expectation across a real holiday, and an
+  affirmative reply submits for real.
+  [`tests/test_agent_loop.py::test_apply_leave_denied_confirmation_blocks_submission`](tests/test_agent_loop.py) —
+  asserts a denial leaves no pending request behind and is reported
+  accurately in the ledger, not as "unknown error".
+- **Verified:** Full suite (50/50) passing on a freshly reseeded database;
+  both new tests rerun 3x back-to-back with no reset to confirm they don't
+  collide with their own leftover data.
+
+---
+
+## BUG-006: a confirmation reply that wasn't a plain yes/no was silently treated as "no" — the user's actual words were discarded, never reaching the model
+
+- **Found:** 2026-08-04, ~15:20 CEST — manual testing via the console. User
+  applied for casual leave, the BUG-005 confirmation gate correctly asked
+  and showed "no reason given," the user then replied with the reason
+  ("it's a doctor appointment") instead of a plain yes/no, and the request
+  was simply aborted without the reason ever being incorporated.
+- **Severity:** High — real user input silently discarded, defeats the
+  purpose of having an LLM reason over the conversation at all
+
+### Description
+Both confirmation gates (`apply_leave` from BUG-005, `cancel_leave` from
+the original design) used a strictly binary check:
+```python
+reply = await self.ask_user(question)
+if reply.strip().lower() not in AFFIRMATIVE:
+    return {"ok": False, "message": "...user did not confirm."}
+```
+Any reply that wasn't an exact match for a word in `AFFIRMATIVE` was
+treated as a flat decline - there was no negative-word detection at all,
+just "not affirmative therefore no." Worse, the literal reply text was
+never included in the returned result, so even a model willing to react to
+it had no way to: the information was discarded before it ever reached the
+`messages` transcript the model reads on its next turn.
+
+### Fix
+- **Fixed:** 2026-08-04, 15:53 CEST
+- **Change:**
+  - [`loop.py`](agent/loop.py) — new `_classify_confirmation_reply()`
+    classifies a reply as `"yes"`, `"no"` (against real `AFFIRMATIVE` and
+    `NEGATIVE` word sets), or `"unclear"`. Both `cancel_leave` and
+    `apply_leave`'s gates now use this: `"unclear"` returns a result with
+    `confirmed: false` and the user's **exact words** embedded in the
+    message, explicitly instructing the model to incorporate the
+    information and retry (or ask again) rather than assuming a decline.
+    Nothing is cancelled or submitted on an unclear reply.
+  - [`prompt.py`](agent/prompt.py) — new rule #9 telling the model
+    explicitly to read an unclear confirmation reply for missing
+    information and retry the same tool call with it included, and to never
+    treat an unclear reply as a "no".
+- **Regression tests:**
+  [`tests/test_agent_loop.py::test_apply_leave_unclear_reply_surfaces_verbatim_text_not_a_false_no`](tests/test_agent_loop.py),
+  [`tests/test_agent_loop.py::test_apply_leave_negative_reply_still_aborts_cleanly`](tests/test_agent_loop.py)
+  (regression guard for genuine declines),
+  [`tests/test_agent_loop.py::test_cancel_leave_unclear_reply_does_not_cancel`](tests/test_agent_loop.py) —
+  the last one deliberately creates and cleans up its own request rather
+  than depending on seeded request #2, after discovering mid-implementation
+  that another pre-existing test in the same file legitimately cancels #2
+  for real, making shared-seed-state assumptions unsafe regardless of test
+  order.
+- **Verified:** Full suite (53/53) passing on a freshly reseeded database.
+
+---
+
+## BUG-007: "next week Thursday" resolved to a Monday — the date anchors were incomplete and self-contradictory
+
+- **Found:** 2026-08-04, ~16:07 CEST — manual testing via the console
+  (trace [`82532d2884b3.jsonl`](traces/82532d2884b3.jsonl)); user asked for
+  "next week thursday, casual leave" and had to correct the agent twice
+- **Severity:** Medium — wrong dates proposed to the user; caught only
+  because the BUG-006 fix let the correction reach the model
+
+### Description
+On Tuesday 2026-08-04, "next week thursday" was resolved to **2026-08-10**,
+which is a Monday. The correct answer was 2026-08-13.
+
+[`prompt.py`](agent/prompt.py)'s anchor block listed only two weekdays, and
+the two disagreed with each other:
+```
+next Monday=2026-08-10     <- Monday of NEXT week
+next Friday=2026-08-07     <- Friday of THIS week (not inside "next week" at all)
+next week=2026-08-10..2026-08-16
+```
+`upcoming()` computed "the next occurrence of weekday N", while the
+`next week` range was computed as a calendar week — so "next Friday" fell
+outside the advertised "next week" range entirely. Worse, no anchor existed
+for Tuesday, Wednesday, Thursday, Saturday or Sunday, so any request naming
+one of those forced the model to compute an offset itself. That is exactly
+the arithmetic the anchor block exists to eliminate, and the model got it
+wrong: with only `next week=2026-08-10..2026-08-16` available it returned
+the range's start date.
+
+Considered and rejected: dropping the anchors and giving the model just
+today's date to compute from. The evidence in this very trace argues
+against it — the model failed at `range start + 3 days`, a single addition,
+so moving *more* arithmetic onto a 7B-Q4 model is the wrong direction. The
+anchors weren't wrong for being deterministic; they were wrong for being
+incomplete and inconsistent.
+
+### Fix
+- **Fixed:** 2026-08-04, 16:34 CEST
+- **Change:** [`prompt.py`](agent/prompt.py) — `build_date_anchors` now
+  emits every day of this week and next week explicitly, each labelled with
+  its weekday name and ISO date, with `today`, `in the past` and
+  `weekend, not a working day` annotations. Both weeks are anchored to
+  calendar Mondays, so the two blocks can no longer disagree about what
+  "next" means. A closing instruction states that `"next <weekday>"` and
+  `"next week <weekday>"` both refer to the Next week block, `"this
+  <weekday>"` to the This week block, and that genuinely ambiguous wording
+  should go to `ask_user` rather than being guessed.
+- **Regression tests:** [`tests/test_date_anchors.py`](tests/test_date_anchors.py)
+  — 20 pure-function assertions across six `today` values (Monday, midweek,
+  Friday, both weekend days, and a late-December date spanning the year
+  boundary): every weekday of both weeks present and correct, no
+  current-week date ever appearing under "Next week", correct `today`/
+  weekend marking, and an explicit assertion of the exact BUG-007 case
+  (`Thursday = 2026-08-13`, and `Thursday = 2026-08-10` absent).
+- **Verified:** Full suite (74/74) passing.
+
+---
+
+## BUG-008: the "Verified outcome" footer turned a normal confirmation conversation into a list of failures
+
+- **Found:** 2026-08-04, ~16:07 CEST — same trace as BUG-007; user asked
+  why a successful application ended with a long footer re-listing things
+  that had already been resolved in the chat
+- **Severity:** Low (presentation), but it actively undermined trust in the
+  ledger by crying wolf on a clean run
+
+### Description
+A single successful leave application produced this final message:
+```
+Your casual leave request for August 13th has been successfully submitted. It is currently pending approval.
+
+Verified outcome (from system records, not the model's account):
+- Apply leave for CASUAL (2026-08-10 to 2026-08-10) did NOT succeed: The user did not give a plain yes/no...
+- Apply leave for CASUAL (2026-08-13 to 2026-08-13) did NOT succeed: The user did not give a plain yes/no...
+- Applied leave: request #10 (CASUAL, 2026-08-13 to 2026-08-13) - succeeded.
+```
+Two problems compounded:
+1. `_record_mutation` logged **unclear-confirmation results** (the BUG-006
+   path) as mutation attempts. They are not attempts — nothing is submitted
+   or cancelled — they are steps in the confirmation handshake that the user
+   just lived through in the chat.
+2. `_finish` appended the footer whenever the log was non-empty, including
+   for a single plain success where the model's own one-line summary
+   already said the same thing.
+
+### Fix
+- **Fixed:** 2026-08-04, 16:34 CEST
+- **Change:** [`loop.py`](agent/loop.py) —
+  - `_record_mutation` returns early on `result["confirmed"] is False`, so
+    unclear-confirmation handshake steps never enter the ledger. The model
+    still receives the full result verbatim (BUG-006 is untouched); only the
+    user-facing footer skips it.
+  - New `_ledger_is_worth_showing()` suppresses the footer for a single
+    mutation that succeeded, and shows it whenever there is something it
+    could actually catch: any failure or denial, or two or more mutations in
+    one run — multi-step runs being precisely the BUG-001 case.
+  - The `FINAL` trace event still carries the complete `verified_actions`
+    list regardless, so the trace keeps full fidelity while the chat text is
+    trimmed.
+- **Regression tests:**
+  [`tests/test_agent_loop.py::test_ledger_still_shown_when_several_mutations_happen`](tests/test_agent_loop.py)
+  — new test proving the BUG-008 cleanup cannot silently undo BUG-001's
+  protection: two successful cancellations in one run must still both be
+  listed. The existing BUG-005/006 tests were updated to assert the split
+  explicitly — the user's verbatim words must reach the model via the tool
+  result, while `"Verified outcome"` must be absent from the user-facing
+  text for a handshake step. Coverage is not weakened: the assertion that
+  moved was on presentation, and the assertion that matters (the model
+  receives the words) is now asserted directly rather than inferred from
+  the footer.
+- **Verified:** Full suite (74/74) passing on a freshly reseeded database,
+  **and twice consecutively with no reset in between** — see below.
+
+---
+
+## BUG-009 (test infrastructure): the suite could not be run twice without wiping the database
+
+- **Found:** recurring throughout 2026-08-02 → 2026-08-04; repeatedly cost
+  time by producing failures that looked like product regressions but were
+  stale fixture data. Previously logged here as a "known non-bug"
+  workaround (`rm lms.db` before every run) rather than being fixed.
+- **Severity:** Low (tests only) — but it masked real signal, which is worse
+  than it sounds: every suite failure had to be manually triaged as
+  "real bug or just stale data?" before it could be trusted.
+
+### Description
+Several tests hardcoded seeded request ids (`request_id: 2`) or fixed dates,
+and mutated shared state without cleaning up. Two concrete clashes:
+`test_cancel_confirmed_actually_cancels` genuinely cancels request #2, so
+`test_cancel_requires_confirmation_and_honours_no` (asserting #2 is still
+`approved`) failed on any rerun. Separately, four newer tests all shared the
+same `_next_christmas_range()` dates, so they tripped the server's real
+OVERLAP rule against each other within a single run.
+
+### Fix
+- **Fixed:** 2026-08-04, 16:34 CEST
+- **Change:** [`tests/test_agent_loop.py`](tests/test_agent_loop.py) — new
+  `_distinct_weekday(slot)` helper returns a future working day unique per
+  caller, skipping weekends and seeded holidays (imported from
+  [`lms/app/seed.py`](lms/app/seed.py) so it cannot drift from the real
+  holiday set). Every test that mutates data now creates its own request and
+  cleans it up in a `finally` block instead of depending on seed ids.
+  `_next_christmas_range()` is retained only for the one test that genuinely
+  needs a holiday inside the range.
+- **Verified:** Full suite run **twice consecutively with no database reset
+  in between — 74/74 both times.** The `rm lms.db` workaround is no longer
+  required.
+
+---
+
+## BUG-010: dates shown as raw ISO, and no anchor coverage beyond next week
+
+- **Found:** 2026-08-04, ~18:00 CEST — raised directly by the user after the
+  BUG-007 fix: dates should read as day/month/year, and the anchor table
+  only covered two weeks, leaving "Christmas" and similar far-future dates
+  unaddressed.
+- **Severity:** Medium — a readability problem that directly weakened the
+  confirmation gate, plus a real coverage gap for distant dates
+
+### Description
+Two related gaps:
+1. Every user-facing date was raw ISO (`2026-08-10`). That is exactly the
+   format in which a wrong date is hardest to notice — BUG-007's wrong date
+   was only caught because the user happened to know 10 August was a Monday.
+2. `build_date_anchors` covered this week and next week day-by-day, and
+   nothing else. Anything further out ("Christmas", "next March", "15
+   December") had no anchor, so the model was back to computing — including
+   the year, which rolls over.
+
+### Fix
+- **Fixed:** 2026-08-04, 18:26 CEST
+- **Change:**
+  - New [`agent/dates.py`](agent/dates.py) — `format_human` /
+    `format_range` render `2026-08-13` as **"Thursday, 13 August 2026"**.
+    The weekday is deliberate: it makes every proposed date self-checking,
+    which is the only defence that scales to dates no anchor table can
+    cover. Malformed input is returned unchanged rather than raising, so a
+    formatting helper can never break a run.
+  - [`loop.py`](agent/loop.py) — the confirmation gate and the ledger both
+    use the human format. ISO remains the machine format for tool
+    arguments and the date inputs; only display changed.
+  - [`prompt.py`](agent/prompt.py) — anchors now also carry a 13-month table
+    (`August 2026 = 2026-08 · … · August 2027 = 2027-08`), which removes the
+    one piece of arithmetic that actually bites at that range: the year
+    rollover. A full day-by-day year would have buried the near-term dates
+    that matter most. Named holidays are explicitly delegated to
+    `read_holidays` rather than recalled from memory, and anything that
+    still cannot be pinned down goes to `ask_user`.
+  - New [`web/src/dates.ts`](web/src/dates.ts) + [`MyLeaves.tsx`](web/src/pages/MyLeaves.tsx)
+    / [`Dashboard.tsx`](web/src/pages/Dashboard.tsx) — tables render
+    "23 – 24 December 2026", collapsing a repeated month/year.
+  - **Display and machine-reading are now decoupled:** leave rows carry
+    `data-start` / `data-end` ISO attributes, and
+    [`read_leave_requests`](agent/tools/browser_tools.py) reads those instead
+    of parsing the displayed text. It returns `start_date`/`end_date` (ISO,
+    for the model to reason with) *and* `dates` (the human string). Changing
+    how a date looks can no longer break how a tool reads it — the failure
+    mode this refactor was specifically meant to prevent.
+- **Regression tests:** new [`tests/test_dates.py`](tests/test_dates.py)
+  (formatting, range collapsing, year-boundary ranges, malformed input,
+  weekday correctness for all seven days) and additions to
+  [`tests/test_date_anchors.py`](tests/test_date_anchors.py) (month table
+  covers a year ahead with explicit years; named holidays delegated to
+  `read_holidays`). The BUG-005 confirmation test now asserts the human
+  format is present *and* that no raw ISO leaks into user-facing text.
+- **Verified:** Full suite (94/94) passing, twice consecutively with no
+  database reset. Frontend typechecks clean (`tsc --noEmit`). Rendered
+  output confirmed visually in the real browser.
+
+---
+
+## BUG-011: the confirmation could be shown before the request was complete
+
+- **Found:** 2026-08-04, ~22:30 CEST — raised by the user; the underlying
+  symptom had already appeared in the BUG-006 trace, where a confirmation
+  read "no reason given" and the user answered the yes/no question with the
+  reason instead.
+- **Severity:** Medium — put an incomplete decision in front of the user and
+  created the exact ambiguity BUG-006 then had to absorb
+
+### Description
+`reason` was optional at every layer: not in the tool schema's `required`
+list, not checked in `_dispatch`, and only conditionally required by the
+server (SICK and UNPAID). So `apply_leave` could reach the confirmation gate
+with no reason, and the user was asked to approve a request that was still
+missing a field — reading literally "… — no reason given. Confirm?".
+
+That is a bad question to ask. The natural human response is to supply the
+reason, which is not a yes/no, which is precisely the case BUG-006's
+three-way classifier had to be built to survive. Fixing the confirmation to
+never be incomplete removes the cause rather than continuing to handle the
+consequence.
+
+### Fix
+- **Fixed:** 2026-08-04, 22:45 CEST
+- **Change:**
+  - [`loop.py`](agent/loop.py) — new `REQUIRED_APPLY_FIELDS`
+    (`leave_type`, `start`, `end`, `reason`) and `_missing_apply_fields()`.
+    `_dispatch` now rejects `apply_leave` **before** the confirmation gate if
+    any is absent, empty or whitespace, returning `needs: [...]` plus an
+    instruction to `ask_user` for the missing detail and explicitly **not**
+    to invent one. Nothing is submitted and no confirmation is shown.
+  - Deliberately implemented in `_dispatch` rather than by adding `reason`
+    to the schema's `required` list: a schema violation pressures a small
+    model to fabricate a value to satisfy it, whereas this path names what
+    is missing and tells the model where to get it.
+  - [`tool_schemas.py`](agent/tool_schemas.py) — `apply_leave` description
+    and the `reason` parameter now state that all four fields are mandatory
+    and that the reason must come from the user.
+  - [`prompt.py`](agent/prompt.py) — rule 8 rewritten to match, noting
+    several missing details can be gathered in one `ask_user` question.
+- **Regression tests:**
+  [`test_apply_leave_without_a_reason_is_never_confirmed`](tests/test_agent_loop.py)
+  (gate never runs, `needs == ["reason"]`, nothing written to the database),
+  [`test_blank_reason_counts_as_missing`](tests/test_agent_loop.py)
+  (whitespace is not a reason — otherwise `reason: " "` would defeat the
+  check), and
+  [`test_model_can_recover_by_asking_then_reapplying`](tests/test_agent_loop.py)
+  (the rejection is a workable instruction, not a dead end: ask_user →
+  re-apply → confirmation now carries the real reason → submits). Four
+  existing tests were given reasons, since they were previously relying on
+  the behaviour this fix removes.
+- **Verified:** Full suite (97/97) passing, twice consecutively with no
+  database reset.
+
+---
+
+## BUG-012: "next friday" resolved to a Tuesday, and the run then died instead of retrying
+
+- **Found:** 2026-08-05, ~00:21 CEST — manual testing via the console
+  (trace [`9e373f72f885.jsonl`](traces/9e373f72f885.jsonl))
+- **Severity:** Medium-High — a wrong date reached the user as a
+  plausible-looking confirmation, and the correction path then dead-ended
+
+### Description
+Today was Wednesday 2026-08-05. The user asked for *"Casual leave, next
+friday, doctor appointment"*. The model called `apply_leave` with
+**2026-08-11 — a Tuesday**. The correct answer, 2026-08-14, was sitting in
+the anchor table it had been given:
+```
+Next week (Monday 2026-08-10 to Sunday 2026-08-16):
+  ...
+  Friday = 2026-08-14
+```
+So this was not a BUG-007-style gap in the data. The table was right; the
+model got the correct *block* (08-11 is in next week) and read the wrong
+*row*. Resolving "next friday" required two hops — phrase → which block →
+which row — and one hop was too many.
+
+The user caught it from the confirmation ("Tuesday, 11 August 2026") and
+replied *"no, not tuesday.. next week friday"*. BUG-006's handling correctly
+surfaced those words verbatim. But the model then answered in prose instead
+of calling a tool, the one-shot nudge from BUG-003 had **already been spent
+earlier in the same run**, so the run ended immediately — with the user's
+correction acknowledged and never acted on.
+
+### Fix
+- **Fixed:** 2026-08-05, 00:37 CEST
+- **Change:**
+  - [`prompt.py`](agent/prompt.py) — the anchors now also list the whole
+    phrase directly (`"next Friday" = 2026-08-14`, for all seven days),
+    removing the block→row indirection that failed. The week tables stay,
+    since they carry the weekend/past/today annotations.
+  - [`loop.py`](agent/loop.py) — new `_weekday_mismatch()` cross-check runs
+    **before** the confirmation gate: if the user named a weekday, the
+    resolved date must actually fall on it, or the call is rejected with the
+    correct place to look. `last_user_text` tracks the user's most recent
+    words, updated on every `ask_user` reply *including the confirmation
+    gate's*, so a correction is what the next attempt is judged against.
+  - [`loop.py`](agent/loop.py) — the bare-text nudge is now budgeted by
+    `max_retries` rather than being one-shot per run, so a model that drifts
+    into prose twice gets the same tolerance every other correction path
+    already has.
+- **Deliberate limitation:** the cross-check is lenient — it passes if *any*
+  named weekday is covered by the range, so "Monday to Wednesday" is never
+  falsely rejected. The cost is that a negated phrase ("not Tuesday, make it
+  Friday") names both weekdays and a Tuesday still passes. Handling negation
+  reliably is NLP this prototype should not attempt; that case remains caught
+  by the user reading the confirmation. This is asserted and explained in
+  `test_a_correction_reply_becomes_the_text_the_check_uses` rather than left
+  as a silent gap.
+- **Regression tests:** new [`tests/test_weekday_check.py`](tests/test_weekday_check.py)
+  (11 pure-function cases: the exact bug, correct dates passing, multi-day
+  ranges, no-weekday-named, ranges over a week, case-insensitive whole-word
+  matching) plus four integration tests in
+  [`tests/test_agent_loop.py`](tests/test_agent_loop.py) — wrong weekday
+  blocked before the gate with nothing written, correct weekday reaching the
+  gate, a correction becoming the text the next attempt is checked against,
+  and the widened nudge budget letting a model recover. Two of these compare
+  request ids before/after rather than checking whether a date is free, since
+  seeded demo data can already occupy it.
+- **Verified:** Full suite (112/112) passing, twice consecutively with no
+  database reset.
+
+---
+
+## BUG-013: the user confirmed a request that could never succeed, then was never told why
+
+- **Found:** 2026-08-05, ~00:48 CEST — manual testing via the console
+  (trace [`896297f31517.jsonl`](traces/896297f31517.jsonl))
+- **Severity:** High — wasted the human's decision on an impossible request,
+  then withheld the one piece of information they needed to fix it
+
+### Description
+Two failures compounding:
+
+**1. Confirmation was taken before validation.** The model proposed 10–28
+August, the gate asked *"15 working days of ANNUAL leave … Confirm?"*, the
+user said yes — and only then did the server reject it for overlapping an
+existing request. The user approved something that was never possible, and
+the real reason arrived after their decision rather than before it.
+
+**2. The model hid the actual error.** The server returned an exact,
+actionable message:
+```
+These dates overlap leave request #3 (2026-08-19 to 2026-08-19, pending).
+```
+The model relayed only *"there's an existing leave request that overlaps
+with your requested dates. Could you please choose a different time
+period?"* — dropping the id and the date. The user asked **"why"**, and then
+**"which leave overlaps with this leave"**, and the model *still* did not
+say; it asked the user to specify which request was causing the overlap —
+information the model had and the user did not. The run then looped through
+the same failure a second time before giving up.
+
+### Fix
+- **Fixed:** 2026-08-05, 00:55 CEST
+- **Change:**
+  - New `POST /api/leaves/validate` in
+    [`leaves_router.py`](lms/app/routers/leaves_router.py) — a dry run that
+    calls `validate_leave_request` and `calculate_working_days` directly and
+    writes nothing. Reusing the same functions means its verdict cannot
+    drift from what a real submission decides, which would be worse than
+    having no pre-flight at all.
+  - New [`browser_tools.validate_leave`](agent/tools/browser_tools.py),
+    called through the already-authenticated session.
+  - [`loop.py`](agent/loop.py) — `apply_leave` now dry-runs **before** the
+    confirmation gate. If validation fails, the call returns the server's
+    exact error text with an explicit note that the user has *not* been
+    asked to confirm, plus an instruction to relay the specific reason
+    including ids and dates. Every confirmation the user now sees is for a
+    request that can actually succeed.
+  - [`prompt.py`](agent/prompt.py) — rule 6 extended: quote the specific
+    reason from an error, never reduce it to "there is a conflict", and if
+    the user asks *why* or *which request*, answer from the error already in
+    hand rather than asking them.
+- **Regression tests** in [`tests/test_agent_loop.py`](tests/test_agent_loop.py):
+  an overlapping request is rejected with no confirmation asked and nothing
+  written, while the blocking request's id reaches the model; the dry run is
+  genuinely read-only; and the dry run's verdict matches a real submission's
+  for the same input (guarding the divergence risk the reuse was chosen to
+  avoid).
+- **Verified:** Full suite (115/115) passing, twice consecutively with no
+  database reset.
+
+---
+
+## BUG-014: the failure explanation was left to the model, so the detail kept getting lost
+
+- **Found:** 2026-08-05, ~01:00 CEST — reported by the user after BUG-013's
+  fix still produced useless messaging: *"I need to know which leaves does it
+  overlap with… without giving any background is useless."*
+- **Severity:** High — the user could not act on a failure they were not told
+  the cause of
+
+### Description
+BUG-013 added pre-flight validation and a **prompt rule** telling the model
+to quote the specific reason. That was the wrong kind of fix, and repeated a
+mistake this project had already learned twice (BUG-001, BUG-005): *a prompt
+rule is not enforcement*. A 7B model paraphrased the detail away anyway
+("there's an existing leave request that overlaps"), and when the user asked
+"why" and then "which leave overlaps with this leave", it asked *them* to
+identify the conflicting request — information the model held and the user
+did not.
+
+A second, smaller flaw: only the *first* overlapping request was reported, so
+a user with two conflicts would clear one and immediately hit the next.
+
+### Fix
+- **Fixed:** 2026-08-05, 01:08 CEST
+- **Approach:** stop routing the explanation through the model at all. The
+  text the user sees is now generated in code from structured error data and
+  put in front of them directly; the model receives the same text afterwards
+  purely to reason about what to do next.
+- **Change:**
+  - [`leave_service.py`](lms/app/services/leave_service.py) — `LeaveError`
+    gained a `context` dict so callers get machine-readable facts instead of
+    having to string-parse a sentence. `OVERLAP` now reports **every**
+    clashing request with id, leave-type name, dates and status;
+    `INSUFFICIENT_BALANCE` carries requested/available/used/pending/allocated.
+  - [`loop.py`](agent/loop.py) — new `_explain_validation_errors()` builds a
+    complete, human-formatted explanation from that context. On a pre-flight
+    failure the loop emits it and calls `ask_user` with it **itself**, so the
+    specifics reach the user regardless of what the model does. The tool
+    result then tells the model the user has *already been shown* the text and
+    to act on their reply rather than repeat it. The same treatment covers the
+    rarer case of a real submission failing after confirmation (a race the dry
+    run cannot see).
+- **Example of what the user now sees:**
+  ```
+  I could not apply ANNUAL leave for Monday, 10 to Friday, 28 August 2026:
+    • It overlaps your existing request #3 - Casual Leave on Wednesday, 19 August 2026 (pending).
+    • It overlaps your existing request #7 - Annual Leave on Monday, 24 to Wednesday, 26 August 2026 (approved).
+
+  Nothing has been submitted. What would you like to do - pick different dates,
+  a different leave type, or cancel the conflicting request?
+  ```
+- **Regression tests:** new
+  [`tests/test_error_explanations.py`](tests/test_error_explanations.py)
+  (7 cases: ids/type/dates/status present, human date format with no raw ISO
+  leaking, all conflicts listed, balance numbers included, unknown error codes
+  still shown in full, multiple different errors all reported) plus two
+  integration tests in [`tests/test_agent_loop.py`](tests/test_agent_loop.py)
+  asserting the user is shown the explanation **and never a confirmation** for
+  an impossible request, and that every overlapping request is named rather
+  than just the first.
+- **Verified:** Full suite (123/123) passing, twice consecutively with no
+  database reset.
+
+---
+
+## BUG-015: the model invented the leave reason, and "reason is required" did not stop it
+
+- **Found:** 2026-08-05, ~14:07 CEST — manual testing via the console
+  (traces [`d9876c5268b3.jsonl`](traces/d9876c5268b3.jsonl),
+  [`37eb246850d3.jsonl`](traces/37eb246850d3.jsonl)). The user's own words
+  at the confirmation: *"no reason is doctor appointment. you did not ask
+  for a reason"*.
+- **Severity:** High — fabricated content submitted onto an official record
+  under the user's name
+
+### Description
+The model called `apply_leave` with reasons the user had never said:
+`"Family gathering"` in one run and `"Personal reasons"` in the other. It was
+never asked, and the user objected at the confirmation.
+
+BUG-011 was supposed to prevent exactly this, but it only checked that
+`reason` was **non-empty**. Presence is not provenance: a model can satisfy a
+non-empty check by making something up, and a plausible-sounding invention is
+*worse* than a blank field because it looks legitimate on the record. The
+prompt already said "never invent a reason" — and, as with BUG-014, a prompt
+rule turned out not to be enforcement.
+
+### Fix
+- **Fixed:** 2026-08-05, 14:19 CEST
+- **Change:** [`loop.py`](agent/loop.py) — new `_reason_is_grounded()`.
+  `self.user_texts` accumulates everything the user actually wrote this run
+  (the task plus every `ask_user` reply, including confirmation-gate
+  replies). Before the confirmation, every content word in the reason must
+  appear in that text; otherwise the call is rejected with
+  *"You wrote the reason X, but the user never said that"* and an
+  instruction to ask. Matching is deliberately forgiving about form but not
+  content: case, punctuation, possessives and plurals all normalise
+  ("doctor's appointment" grounds "doctor appointment"), and structural
+  filler ("reason", "leave", "day") is ignored so *"personal reasons"* is
+  grounded by *"it is personal"*. Adding unsaid detail is still rejected —
+  "doctor appointment in Berlin" does not pass on "doctor appointment".
+- Requiring the user's own words is the right outcome independent of the
+  bug: the reason is stored on a leave record, so it should read as what the
+  employee said, not as the agent's paraphrase.
+- **Regression tests:** new
+  [`tests/test_reason_grounding.py`](tests/test_reason_grounding.py)
+  (16 cases, including both real invented reasons verbatim, embellishment,
+  filler-only reasons, and the normalisation cases that must still pass)
+  plus three integration tests in
+  [`tests/test_agent_loop.py`](tests/test_agent_loop.py): an invented reason
+  never reaches a confirmation and writes nothing; a reason stated in the
+  user's own request passes straight through; and the full recovery path
+  (rejected → `ask_user` → the user's word → confirmation → submitted, with
+  the stored reason asserted to be the user's).
+- **Also fixed while here:** the `_distinct_weekday` test-fixture helper
+  allocated dates by fixed offsets, and slot 17 landed in January 2027 —
+  balances only exist for the current year, so it failed with "No allocation
+  exists for 2027", a fixture problem that looks exactly like a product bug.
+  It now picks from a precomputed list of bookable days bounded by 31
+  December and wraps, so it cannot drift out of the year however far into it
+  "today" moves. Seven existing tests also had to have their task text
+  actually mention their reason, which is what a real request looks like
+  anyway.
+- **Verified:** Full suite (142/142) passing, twice consecutively with no
+  database reset.
+
+---
+
+## Known non-bugs (logged so they aren't rediscovered)
+- **The `screenshot` tool captures real pixels but the model never sees
+  them** — `llm.py` only sends text to LM Studio, no image content blocks.
+  This is a deliberate scope boundary (see conversation), not a bug: fixing
+  it would require a vision-capable model and a real architecture change,
+  not a patch.
