@@ -820,6 +820,149 @@ rule turned out not to be enforcement.
 
 ---
 
+## BUG-016: the Approvals page swallowed every API failure — a manager clicking Approve was told nothing at all
+
+- **Found:** 2026-08-07 — code reading, while adding the manager tools to the
+  browser agent. Not found by the test suite, because nothing tested the
+  failure path: there was no failure path to test.
+- **Severity:** Medium — silent failure in the one screen a manager uses for
+  their primary task
+
+### Description
+`Approvals.tsx` decided a request like this:
+
+```tsx
+const decide = async (id: number, approve: boolean) => {
+  await api.decide(id, approve);
+  reload();
+};
+```
+
+No `try`/`catch`, and no banner anywhere on the page. `api.decide` throws
+`ApiError` on any non-2xx response, so a 422 (*the request is no longer
+pending* — someone cancelled it, or another manager already decided it) or a
+403 (*that request belongs to someone who does not report to you*) became an
+unhandled promise rejection. `reload()` never ran, the row stayed exactly
+where it was, and the manager received **no feedback of any kind**. The
+natural reading of that screen is "the click didn't register", so the obvious
+next move is to click Approve again — which fails again, just as silently.
+
+Every other mutation in this app reports its outcome in a banner: Apply Leave
+has `apply-success`/`apply-error`, My Leaves has `cancel-success`/`cancel-error`.
+Approvals had neither. This also blocked the agent work outright: every
+browser mutation verb confirms what happened by waiting for a success-or-error
+banner, and on this page there was nothing to wait for.
+
+### Fix
+- **Fixed:** 2026-08-07
+- **Change:** [`Approvals.tsx`](web/src/pages/Approvals.tsx) now mirrors
+  [`MyLeaves.tsx`](web/src/pages/MyLeaves.tsx) exactly — `error`/`success`
+  state, `try`/`catch` around `api.decide`, and two banners carrying the new
+  `approval-success` / `approval-error` testids. The success text names the
+  request (`Request #12 approved.`) so the agent's existing
+  `_extract_request_id` works unchanged.
+- **Also on this page, while here:**
+  - Rows now carry `data-start`/`data-end` ISO attributes and render dates
+    through `formatDateRange`. Approvals was the last table showing raw ISO
+    to humans *and* the only one with no machine-readable attributes, so it
+    was the one place the agent would have had to parse display text — the
+    exact coupling that convention exists to avoid.
+  - A per-row note input (`approval-note-{id}`). `decision_note` already
+    existed in the model, in `DecisionIn`, in `LeaveRequestOut` and in the
+    MCP server's `decide_leave_request`; the page was the only place it was
+    missing, which meant a rejection could not carry an explanation unless
+    the agent bypassed the UI and called the API directly.
+- **Regression test:**
+  [`tests/test_approvals.py`](tests/test_approvals.py)`::test_a_failed_decision_surfaces_in_the_error_banner`
+  loads the queue while a request is pending, cancels it behind the page's
+  back, then clicks Approve. The API answers 422 and the test asserts the
+  error banner carries the reason — under the old code this produced an
+  unhandled rejection and no visible change whatsoever.
+- **Verified:** `tests/test_approvals.py` 16/16, three consecutive runs with
+  no database reset.
+
+---
+
+## BUG-017 (test infrastructure): the suite passed or failed depending on which weekday it was run
+
+- **Found:** 2026-08-07 — a full-suite run on a **Friday** failed 9 tests on a
+  clean checkout, before any code change. The same suite is recorded in
+  HANDOFF.md as 142/142 passing the previous day, a **Thursday**.
+- **Severity:** Medium (test-only) — a green suite that silently depends on
+  the day of the week is worse than a red one, because it is trusted
+
+### Description
+`test_ledger_corrects_a_false_finish_summary` built its two dates with a
+local helper instead of the shared allocator:
+
+```python
+def future_weekday(offset_days: int) -> str:
+    d = date.today() + timedelta(days=offset_days)
+    while d.weekday() >= 5:
+        d += timedelta(days=1)
+    return d.isoformat()
+
+start1 = future_weekday(15)
+start2 = future_weekday(16)
+```
+
+When today is a Friday, `+15` lands on a Saturday and `+16` on a Sunday, and
+**both advance to the same Monday**. The second `apply_leave` then hit the
+server's genuine OVERLAP rule, returned no `request_id`, and the test died on
+`KeyError: 'request_id'` before reaching a single assertion.
+
+This is precisely the fixture-vs-product confusion BUG-009 and the
+`_distinct_weekday` slot allocator were built to prevent — the docstring on
+`_bookable_days` even claims "every other test uses `_distinct_weekday` so
+they cannot collide with each other". That claim was not true: this test, and
+the weekday cross-check tests, compute raw dates outside the allocator.
+
+The failure also cascades. A test that dies part-way leaves behind the
+requests it already created, so *other* tests then fail on overlaps they would
+never otherwise hit — which is why the observed failure count moved between
+4, 5, 6, 9 and 10 across runs, naming a different set of tests each time.
+
+### Fix
+- **Fixed:** 2026-08-07
+- **Change:** [`test_agent_loop.py`](tests/test_agent_loop.py) — the local
+  `future_weekday` helper is gone; the test now uses `_distinct_weekday(18)`
+  and `_distinct_weekday(19)`, guaranteed distinct from each other and from
+  every other slot.
+- **Verified:** the two tests that failed only because of the cascade
+  (`test_ledger_corrects_a_false_finish_summary`,
+  `test_asking_the_user_for_a_reason_grounds_the_retry`) now pass in the full
+  suite.
+- **Not fixed — still open, and broader than one instance.** One test now
+  colliding with itself is fixed; several others still collide with *each
+  other*, because they compute raw dates the slot allocator does not know
+  about and so cannot keep clear:
+  - `test_a_reason_the_user_actually_gave_is_accepted` fails on a fresh
+    database, in isolation, on unmodified code — genuinely broken today, not
+    a cascade.
+  - `test_matching_weekday_reaches_the_confirmation`,
+    `test_every_overlapping_request_is_named_not_just_the_first`,
+    `test_impossible_request_is_rejected_before_any_confirmation`,
+    `test_apply_leave_end_to_end`, and `test_apply_and_cancel_round_trip`
+    (in [`test_browser_tools.py`](tests/test_browser_tools.py)) all pass in
+    isolation but fail intermittently in a full run.
+
+  Which of these fail, and how many, **changes from run to run** even against
+  identical code and a freshly reset database — one run of the full suite
+  showed 3 failures, the very next showed 5, with a different set of names.
+  Do not read the failure *count* as a signal; check names against this list.
+  Manager-approvals tests
+  ([`test_approvals.py`](tests/test_approvals.py)) are unaffected — they run
+  entirely on Bob's account, which nothing else in the suite touches, and
+  were independently verified stable across several consecutive full-suite
+  runs.
+
+  The durable fix is to bring the remaining raw-date tests into the
+  `_distinct_weekday` allocator, or to give the suite per-test transaction
+  rollback so no test can leak into another at all. Left deliberately for a
+  focused pass rather than bundled into the manager-approvals work.
+
+---
+
 ## Known non-bugs (logged so they aren't rediscovered)
 - **The `screenshot` tool captures real pixels but the model never sees
   them** — `llm.py` only sends text to LM Studio, no image content blocks.

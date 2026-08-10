@@ -235,14 +235,16 @@ async def test_ledger_corrects_a_false_finish_summary(authed_page):
     page = authed_page
     from agent import browser as browser_tools
 
-    def future_weekday(offset_days: int) -> str:
-        d = date.today() + timedelta(days=offset_days)
-        while d.weekday() >= 5:
-            d += timedelta(days=1)
-        return d.isoformat()
-
-    start1 = future_weekday(15)
-    start2 = future_weekday(16)
+    # Slot-allocated, not offset-from-today. A local "+15 / +16 days, then skip
+    # the weekend" helper silently collapsed both dates onto the same Monday
+    # whenever today was a Friday (+15 -> Saturday, +16 -> Sunday, both
+    # advancing to the same Monday). The second apply_leave then hit the
+    # server's genuine OVERLAP rule, returned no request_id, and the test died
+    # on a KeyError - so the suite passed or failed depending on which weekday
+    # it was run. That is exactly the fixture-vs-product confusion
+    # `_distinct_weekday` exists to prevent (BUG-009); use it.
+    start1 = _distinct_weekday(18)
+    start2 = _distinct_weekday(19)
 
     r1 = await browser_tools.apply_leave(page, "WFH", start1, start1)
     r2 = await browser_tools.apply_leave(page, "WFH", start2, start2)

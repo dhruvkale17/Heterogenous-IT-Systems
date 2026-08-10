@@ -1,10 +1,14 @@
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, ApiError } from "../api";
 import type { LeaveRequestOut } from "../types";
 import { testids } from "../testids";
+import { formatDateRange } from "../dates";
 
 export default function Approvals() {
   const [queue, setQueue] = useState<LeaveRequestOut[] | null>(null);
+  const [notes, setNotes] = useState<Record<number, string>>({});
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
 
   const reload = () => api.approvalsQueue().then(setQueue);
 
@@ -12,36 +16,86 @@ export default function Approvals() {
     reload();
   }, []);
 
+  // BUG-016: this used to be `await api.decide(...); reload();` with no
+  // try/catch and no banner. A 422 (the request is no longer pending) or a
+  // 403 (not your report) became an unhandled promise rejection: the row
+  // simply stayed put and the manager was told nothing at all. Every other
+  // mutation in this app reports its outcome in a banner; this one silently
+  // swallowed it.
   const decide = async (id: number, approve: boolean) => {
-    await api.decide(id, approve);
-    reload();
+    setError(null);
+    setSuccess(null);
+    try {
+      await api.decide(id, approve, notes[id]?.trim() || undefined);
+      setSuccess(`Request #${id} ${approve ? "approved" : "rejected"}.`);
+      reload();
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : `Could not ${approve ? "approve" : "reject"} request #${id}.`,
+      );
+    }
   };
 
   return (
     <div>
       <h2>Pending approvals</h2>
+
+      {error && (
+        <div className="error-banner" data-testid={testids.approvalError}>
+          {error}
+        </div>
+      )}
+      {success && (
+        <div className="success-banner" data-testid={testids.approvalSuccess}>
+          {success}
+        </div>
+      )}
+
       <table className="leave-table">
         <thead>
           <tr>
+            <th>#</th>
             <th>Employee</th>
             <th>Type</th>
             <th>Dates</th>
             <th>Days</th>
             <th>Reason</th>
+            <th>Note</th>
             <th></th>
           </tr>
         </thead>
         <tbody>
           {queue?.map((r) => (
-            <tr key={r.id} data-testid={testids.approvalRow(r.id)}>
+            // data-start/data-end carry machine-readable ISO dates so the
+            // agent never has to parse the human-formatted cell text - the
+            // same contract My Leaves uses.
+            <tr
+              key={r.id}
+              data-testid={testids.approvalRow(r.id)}
+              data-start={r.start_date}
+              data-end={r.end_date}
+            >
+              <td>{r.id}</td>
               <td>{r.employee_name}</td>
               <td>{r.leave_type_name}</td>
               <td>
-                {r.start_date}
-                {r.start_date !== r.end_date ? ` → ${r.end_date}` : ""}
+                {formatDateRange(r.start_date, r.end_date)}
+                {r.half_day ? " (half day)" : ""}
               </td>
               <td>{r.days_count}</td>
               <td>{r.reason || "—"}</td>
+              <td>
+                <input
+                  data-testid={testids.approvalNote(r.id)}
+                  placeholder="Optional note"
+                  value={notes[r.id] ?? ""}
+                  onChange={(e) =>
+                    setNotes((prev) => ({ ...prev, [r.id]: e.target.value }))
+                  }
+                />
+              </td>
               <td>
                 <button data-testid={testids.approvalApprove(r.id)} onClick={() => decide(r.id, true)}>
                   Approve
@@ -54,7 +108,7 @@ export default function Approvals() {
           ))}
           {queue?.length === 0 && (
             <tr>
-              <td colSpan={6}>Nothing pending.</td>
+              <td colSpan={8}>Nothing pending.</td>
             </tr>
           )}
         </tbody>

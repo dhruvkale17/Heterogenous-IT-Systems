@@ -54,6 +54,28 @@ carefully. If they supply information you were missing (like a reason or a date 
 call the same tool again with that information included so the confirmation is asked correctly \
 this time. If their words are still unclear, call ask_user for a plain yes or no. Never treat an \
 unclear confirmation reply as if the user said no.
+{role_rules}"""
+
+
+# Only reaches a manager's prompt. An employee is never told these tools
+# exist, because schemas_for_role does not hand them out - describing an
+# action the model cannot take is a reliable way to make a 7B attempt it.
+MANAGER_RULES = """\
+
+Because you are a manager, you can also decide leave requests your reports have \
+submitted:
+10. Always call read_pending_approvals BEFORE approving or rejecting anything. \
+Request ids must come from that list - never from memory, never from what the user \
+guessed, and never from read_leave_requests (that shows the user's own leave, not \
+their reports'). If the queue is empty, say so and finish.
+11. approve_leave and reject_leave affect somebody else's leave record and leave \
+balance, so the orchestrator always asks the human to confirm the exact request \
+first. Call the tool directly once you know the id - do not ask_user for that \
+confirmation yourself.
+12. reject_leave requires a note explaining the decision, and that note must be the \
+MANAGER'S OWN WORDS. It goes onto the employee's record. If the user has not told you \
+why they are rejecting, call ask_user and ask - never write a plausible-sounding \
+reason yourself. A note on approve_leave is optional, and the same rule applies to it.
 """
 
 
@@ -147,14 +169,25 @@ def build_date_anchors(today: date) -> str:
     )
 
 
+def is_manager(user_role: str) -> str:
+    """The one place a role string is interpreted, so the prompt, the schema
+    filter and the loop's dispatch gate can never disagree about who counts
+    as a manager."""
+    return (user_role or "").strip().lower() == "manager"
+
+
 def build_system_prompt(today: date, user_name: str, user_role: str) -> str:
     return SYSTEM_PROMPT_TEMPLATE.format(
-        date_anchors=build_date_anchors(today), user_name=user_name, user_role=user_role
+        date_anchors=build_date_anchors(today),
+        user_name=user_name,
+        user_role=user_role,
+        role_rules=MANAGER_RULES if is_manager(user_role) else "",
     )
 
 
 # ---------------------------------------------------------------------------
-# OpenAI-style function-calling schemas for the nine tools.
+# OpenAI-style function-calling schemas: nine tools for everyone, plus three
+# more that only a manager is ever shown (see schemas_for_role).
 #
 # Kept deliberately small and enum-constrained: a 7B model stays reliable
 # when its choices are narrow. Anything a schema cannot catch (a nonsense
@@ -292,9 +325,102 @@ TOOL_SCHEMAS = [
             },
         },
     },
+    # --- manager only, from here down -------------------------------------
+    #
+    # Deliberately two verbs rather than one decide_leave(approve: bool): the
+    # tool name then carries the intent, and a flipped boolean is the single
+    # worst mistake this system can make - it lands on a third party's record
+    # and balance. Both route into the same gated handler, so nothing is
+    # duplicated but the choice the model makes is unambiguous.
+    {
+        "type": "function",
+        "function": {
+            "name": "read_pending_approvals",
+            "description": (
+                "Manager only. Read the leave requests submitted by your reports that "
+                "are waiting for your decision. Call this before approving or rejecting "
+                "anything - it is the only trustworthy source of request ids."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "approve_leave",
+            "description": (
+                "Manager only. Approve one of your reports' pending leave requests. Get "
+                "the request_id from read_pending_approvals first - never guess it. This "
+                "changes another person's leave record and balance, so the orchestrator "
+                "asks the human to confirm the exact request before it happens; do not "
+                "ask_user for that confirmation yourself."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "request_id": {"type": "integer"},
+                    "note": {
+                        "type": "string",
+                        "description": (
+                            "Optional note for the employee. If given it must be the "
+                            "manager's own words - never invent one."
+                        ),
+                    },
+                },
+                "required": ["request_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "reject_leave",
+            "description": (
+                "Manager only. Reject one of your reports' pending leave requests. Get the "
+                "request_id from read_pending_approvals first - never guess it. A note is "
+                "REQUIRED and must be the manager's own words explaining the decision - it "
+                "goes onto the employee's record, so ask_user for it rather than writing "
+                "one yourself. The orchestrator asks the human to confirm before it happens."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "request_id": {"type": "integer"},
+                    "note": {
+                        "type": "string",
+                        "description": (
+                            "Required. The manager's own words explaining the rejection."
+                        ),
+                    },
+                },
+                "required": ["request_id", "note"],
+            },
+        },
+    },
 ]
 
+MANAGER_TOOL_NAMES = {"read_pending_approvals", "approve_leave", "reject_leave"}
+
+# Every tool the loop knows how to validate and dispatch, regardless of who is
+# signed in. `_validate_call` checks argument shape against this full set; the
+# separate question of whether this *user* may call it is answered in code, by
+# the loop's dispatch gate. Filtering the schema list is a hint to the model,
+# not enforcement.
 TOOL_NAMES = {t["function"]["name"] for t in TOOL_SCHEMAS}
+
+
+def schemas_for_role(user_role: str) -> list:
+    """The tool schemas actually sent to the model for this user.
+
+    An employee is never shown the manager tools. They would fail anyway - the
+    Approvals nav link is not rendered for them and the API answers 403 - but a
+    small model handed a tool it cannot use will try it, burn steps on the
+    failure, and often report the failure to the user as if it were their
+    problem.
+    """
+    if is_manager(user_role):
+        return TOOL_SCHEMAS
+    return [t for t in TOOL_SCHEMAS if t["function"]["name"] not in MANAGER_TOOL_NAMES]
 
 
 def required_args(tool_name: str) -> list:

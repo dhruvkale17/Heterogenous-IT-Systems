@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
 
@@ -192,6 +192,14 @@ def approval_reject(request_id: int) -> str:
     return f"approval-reject-{request_id}"
 
 
+def approval_note(request_id: int) -> str:
+    return f"approval-note-{request_id}"
+
+
+APPROVAL_SUCCESS = "approval-success"
+APPROVAL_ERROR = "approval-error"
+
+
 PAGE_PATHS = {
     "dashboard": "/dashboard",
     "apply_leave": "/apply",
@@ -208,7 +216,10 @@ NAV_TESTIDS = {
 
 
 # ---------------------------------------------------------------------------
-# The nine tool verbs. Each drives the real page and returns compact JSON.
+# The tool verbs. Each drives the real page and returns compact JSON.
+#
+# Nine are available to everyone; read_pending_approvals and decide_leave back
+# the three manager-only tools, which prompt.py hands out by role.
 # ---------------------------------------------------------------------------
 class ToolError(Exception):
     """Raised for a tool-usage problem (bad args, element not found) -
@@ -393,6 +404,90 @@ async def cancel_leave(page: Page, request_id: int) -> Dict[str, Any]:
         return {"ok": False, "error": (await error.inner_text()).strip()}
 
     return {"ok": True, "status": "cancelled", "message": (await success.inner_text()).strip()}
+
+
+async def read_pending_approvals(page: Page) -> List[Dict[str, Any]]:
+    """Read the manager's queue of requests awaiting a decision.
+
+    Same shape as read_leave_requests, plus the employee the request belongs
+    to - a manager deciding someone else's leave needs to know whose it is.
+    Only managers can reach this page at all; the nav link is not rendered for
+    anyone else and the API refuses the call.
+    """
+    await _ensure_on(page, "approvals")
+    rows = []
+    trs = page.locator("[data-testid^='approval-row-']")
+    count = await trs.count()
+    for i in range(count):
+        tr = trs.nth(i)
+        testid = await tr.get_attribute("data-testid")
+        req_id = int(testid.replace("approval-row-", ""))
+        cells = tr.locator("td")
+        cell_texts = [
+            (await cells.nth(j).inner_text()).strip() for j in range(await cells.count())
+        ]
+        # id, employee, type, dates, days, reason, note, [actions]
+        rows.append(
+            {
+                "id": req_id,
+                "employee": cell_texts[1] if len(cell_texts) > 1 else None,
+                "type": cell_texts[2] if len(cell_texts) > 2 else None,
+                "start_date": await tr.get_attribute("data-start"),
+                "end_date": await tr.get_attribute("data-end"),
+                "dates": cell_texts[3] if len(cell_texts) > 3 else None,
+                "days": cell_texts[4] if len(cell_texts) > 4 else None,
+                "reason": cell_texts[5] if len(cell_texts) > 5 else None,
+            }
+        )
+    return rows
+
+
+async def decide_leave(
+    page: Page, request_id: int, approve: bool, note: Optional[str] = None
+) -> Dict[str, Any]:
+    """Approve or reject a pending request through the real approvals page.
+
+    The note goes into the row's own input before the button is clicked, so
+    the decision and its note are submitted by the page exactly as they would
+    be for a human manager - this stays on the UI rather than shortcutting to
+    the API, which is the whole point of the browser agent.
+    """
+    await _ensure_on(page, "approvals")
+
+    testid = approval_approve(request_id) if approve else approval_reject(request_id)
+    button = page.get_by_test_id(testid)
+    if await button.count() == 0:
+        raise ToolError(
+            f"No {'approve' if approve else 'reject'} button for request #{request_id}. "
+            "It is not in your pending queue - it may already be decided, or it may "
+            "belong to someone who does not report to you."
+        )
+
+    if note:
+        note_box = page.get_by_test_id(approval_note(request_id))
+        if await note_box.count() > 0:
+            await note_box.fill(note)
+
+    await button.click()
+
+    success = page.get_by_test_id(APPROVAL_SUCCESS)
+    error = page.get_by_test_id(APPROVAL_ERROR)
+    try:
+        await success.or_(error).wait_for(state="visible", timeout=8_000)
+    except Exception:
+        raise ToolError(
+            "Approvals page did not respond (no success or error banner appeared)."
+        )
+
+    if await error.count() > 0 and await error.is_visible():
+        return {"ok": False, "error": (await error.inner_text()).strip()}
+
+    return {
+        "ok": True,
+        "status": "approved" if approve else "rejected",
+        "request_id": request_id,
+        "message": (await success.inner_text()).strip(),
+    }
 
 
 async def screenshot(page: Page, path: str) -> Dict[str, Any]:

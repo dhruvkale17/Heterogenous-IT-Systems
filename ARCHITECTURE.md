@@ -1,6 +1,6 @@
 # Browser Agent for a Leave Management System — Technical Overview
 
-**Status:** Working prototype · **Codebase:** ~6,200 lines across 14 source modules · **Tests:** 142 passing (3 consecutive runs, no DB reset) · **Bugs found & fixed:** 15 (see [BUGS.md](BUGS.md))
+**Status:** Working prototype · **Codebase:** ~4,650 lines across 15 source modules · **Tests:** ~153–155 passing; a handful intermittent (see [BUGS.md](BUGS.md) BUG-017) · **Bugs found & fixed:** 17 (see [BUGS.md](BUGS.md))
 
 ---
 
@@ -29,7 +29,7 @@ flowchart TB
     subgraph orch["Agent Orchestrator · FastAPI :8100"]
         Server["server.py<br/>WebSocket /ws"]
         Loop["loop.py<br/>plan → act → observe<br/>+ guardrails"]
-        Tools["tools/browser_tools.py<br/>9 semantic verbs"]
+        Tools["browser.py<br/>semantic verbs<br/>9 shared + 3 manager-only"]
     end
 
     LLM["<b>LM Studio</b> :1234<br/>Qwen2.5-7B-Instruct<br/>OpenAI-compatible API"]
@@ -62,7 +62,7 @@ flowchart TB
 
 ## 3. The load-bearing design decision
 
-> **The model never sees the DOM.** It chooses from 9 high-level verbs. Playwright does all DOM work behind stable `data-testid` selectors. Every tool returns compact JSON — never markup.
+> **The model never sees the DOM.** It chooses from a handful of high-level verbs — 9 for an employee, 12 for a manager. Playwright does all DOM work behind stable `data-testid` selectors. Every tool returns compact JSON — never markup.
 
 This exists because the target is a **7B 4-bit local model**. Such a model fails immediately if asked to plan over raw HTML or accessibility trees. Narrowing its job to "pick one of 9 verbs" is what makes it viable at all.
 
@@ -117,15 +117,15 @@ Two conventions exist specifically to serve the agent:
 
 | File | Lines | Purpose |
 |---|---|---|
-| `loop.py` | 801 | Agent loop + **all guardrails** |
-| `browser.py` | 425 | Everything browser-facing: session, auth handshake, the `data-testid` contract, and the 9 verbs |
-| `prompt.py` | 304 | Everything the model is told: system prompt, date anchors, tool schemas |
+| `loop.py` | 1005 | Agent loop + **all guardrails** |
+| `browser.py` | 520 | Everything browser-facing: session, auth handshake, the `data-testid` contract, and the verbs |
+| `prompt.py` | 430 | Everything the model is told: system prompt, date anchors, role-gated tool schemas |
 | `server.py` | 128 | FastAPI, WebSocket, session management |
 | `llm.py` | 76 | OpenAI-compatible chat-completions client |
 | `events.py` | 71 | Trace event schema + emitter |
 | `dates.py` | 47 | Human-readable date formatting |
 
-**The 9 tools:**
+**The 9 shared tools:**
 
 | Tool | Type | Notes |
 |---|---|---|
@@ -138,6 +138,40 @@ Two conventions exist specifically to serve the agent:
 | `screenshot` | debug | Real PNG — for humans only |
 | `ask_user` | control | Pauses run, awaits human reply |
 | `finish` | control | Ends run with summary |
+
+**Plus 3 shown only to a manager:**
+
+| Tool | Type | Notes |
+|---|---|---|
+| `read_pending_approvals` | read | The manager's queue; the only trustworthy source of request ids |
+| `approve_leave` | **mutation** | Clicks Approve on the real page; note optional |
+| `reject_leave` | **mutation** | Clicks Reject; note **required** and grounded in the manager's words |
+
+### Role gating, in two layers
+
+`prompt.schemas_for_role()` decides which schemas are sent to the model, so an
+employee is never told the manager tools exist — a small model handed a tool it
+cannot use will try it, burn steps on the failure, and often relay the failure
+to the user as if it were their problem.
+
+That is a hint, not a guarantee, so `_dispatch` **also** refuses the three verbs
+in code for a non-manager. Schema filtering is a prompt rule; a prompt rule is
+not enforcement. Without the second layer a non-manager reaches a page whose nav
+link does not render and fails with an opaque navigation timeout rather than a
+legible refusal.
+
+### Why `approve_leave` and `reject_leave`, not `decide_leave(approve: bool)`
+
+The tool name carries the intent. A flipped boolean is the worst single mistake
+this system can make — it lands on a third party's record and balance — and a
+boolean argument is exactly the kind of thing a 7B model inverts. Both verbs
+route into one gated handler, so nothing is duplicated but the choice the model
+makes is unambiguous.
+
+The same reasoning drives the argument list: **the model supplies a request id
+and nothing else.** The employee's name, the leave type, the dates and the
+working-day count in the confirmation are all read from the live queue, so the
+model cannot misdescribe what it is about to approve even if it wants to.
 
 ---
 
@@ -189,6 +223,10 @@ Every one traces to an observed failure, not speculation.
 | Pre-flight validation | Confirming a request that then fails | BUG-013 |
 | Code-generated explanations | Model paraphrasing away "which request?" | BUG-014 |
 | Reason grounding | Model inventing "Family gathering" | BUG-015 |
+| **Manager role check in `_dispatch`** | An employee reaching an approval verb | design |
+| **Approval existence check** | Confirming a decision on a request not in the queue | design (BUG-013 pattern) |
+| **Decision-note grounding** | Model inventing why someone's leave was refused | design (BUG-015 pattern) |
+| **Confirmation gate — approve/reject** | Deciding a third party's leave without consent | design (BUG-005 pattern) |
 
 ---
 
@@ -205,11 +243,14 @@ Every one traces to an observed failure, not speculation.
 - Live trace streaming (WebSocket) + JSONL persistence per run
 - Screenshot capture — verified as genuine PNG
 
-**Verified by test suite (142 passing, twice consecutively with no DB reset):**
+- Manager approve/reject **through the agent**, with the decision confirmed by a human and the note traceable to the manager's own words
+
+**Verified by test suite (~153–155 passing; see BUG-017 for known-intermittent fixtures):**
 - 28 business-rule tests — working days, holidays, overlap, balance refunds, cancellation windows
 - 31 agent-loop control-flow tests — every guardrail above
+- 16 approval tests — the two manager verbs against the live app, every gate around them, and role-gated schema exposure (3 consecutive runs, no DB reset)
 - Date handling — anchors, formatting, year boundaries, weekday cross-check
-- All 9 tools against a live LMS
+- All 12 tools against a live LMS
 
 ---
 
@@ -223,7 +264,6 @@ Every one traces to an observed failure, not speculation.
 
 ### Functional gaps
 
-- **No manager approval tool.** The LMS has a full approvals API and UI, but the agent has no `approve`/`reject` verb — a manager cannot use the agent for their primary task.
 - **No cross-run memory.** Each chat message starts a fresh `loop.run()` with `messages` rebuilt from scratch. The agent cannot remember a previous exchange.
 - **No leave editing** — apply and cancel only; no modify-in-place.
 - **Half-day support** exists in the API, model and schema but is rarely exercised by the agent.

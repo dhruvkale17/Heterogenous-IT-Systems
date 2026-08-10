@@ -13,7 +13,7 @@ deleting a check that looks arbitrary out of context.
 
 Shape of a turn:
     build context -> call model -> validate the tool call
-      -> _dispatch (routing, plus the two gated mutations)
+      -> _dispatch (routing, plus the three gated mutations)
       -> record what actually happened -> loop
 
 Budgets: AGENT_MAX_STEPS per task, AGENT_MAX_RETRIES per tool.
@@ -46,7 +46,7 @@ from .events import (
     EventEmitter,
 )
 from .llm import LLMClient, LLMError
-from .prompt import TOOL_NAMES, TOOL_SCHEMAS, required_args
+from .prompt import TOOL_NAMES, is_manager, required_args, schemas_for_role
 from . import browser as browser_tools
 
 AskUserFn = Callable[[str], Awaitable[str]]
@@ -174,6 +174,19 @@ def _weekday_mismatch(user_text: str, start_iso: str, end_iso: str) -> Optional[
     )
 
 
+def _safe_range(start_iso: Optional[str], end_iso: Optional[str], fallback: Optional[str]) -> str:
+    """Human-readable date range from the row's ISO attributes.
+
+    Falls back to the page's own display text if the attributes are missing or
+    unparseable, so a formatting change on the page can degrade this text but
+    can never raise inside a confirmation the human is waiting on.
+    """
+    try:
+        return format_range(str(start_iso), str(end_iso))
+    except (ValueError, TypeError):
+        return fallback or "an unknown date"
+
+
 def _classify_confirmation_reply(reply: str) -> str:
     """Three-way, not binary: a reply that's neither a clear yes nor a clear
     no (e.g. "it's a doctor appointment") must not be silently treated as a
@@ -243,6 +256,9 @@ class AgentLoop:
 
     async def run(self, task: str) -> str:
         system_prompt = prompt_mod.build_system_prompt(date.today(), self.user_name, self.user_role)
+        # An employee is never shown the manager tools at all (the dispatch
+        # gate refuses them regardless - this only keeps them out of sight).
+        tool_schemas = schemas_for_role(self.user_role)
         messages: list[Dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": task},
@@ -268,7 +284,7 @@ class AgentLoop:
 
         while step < self.max_steps:
             try:
-                assistant_msg = await self.llm.chat(messages, TOOL_SCHEMAS)
+                assistant_msg = await self.llm.chat(messages, tool_schemas)
             except LLMError as e:
                 await self.emitter.emit(ERROR, {"message": str(e)})
                 return f"I couldn't reach the language model: {e}"
@@ -423,7 +439,7 @@ class AgentLoop:
         """Append a ground-truth line for apply_leave/cancel_leave, built only
         from the tool's actual result - this is what the ledger in _finish
         reports, regardless of what the model later claims happened."""
-        if name not in ("apply_leave", "cancel_leave"):
+        if name not in ("apply_leave", "cancel_leave", "approve_leave", "reject_leave"):
             return
 
         if result.get("confirmed") is False:
@@ -457,6 +473,20 @@ class AgentLoop:
                     f"Apply leave for {args.get('leave_type')} on {when} "
                     f"did NOT succeed: {errors}"
                 )
+            self.mutation_log.append(line)
+        elif name in ("approve_leave", "reject_leave"):
+            # A decision on someone else's leave is the mutation most worth
+            # recording from ground truth: the employee it affects is not in
+            # the conversation to notice if the model misreports it (BUG-001).
+            request_id = args.get("request_id")
+            past, noun = (
+                ("Approved", "Approval") if name == "approve_leave" else ("Rejected", "Rejection")
+            )
+            if result.get("ok"):
+                line = f"{past} request #{request_id} - succeeded."
+            else:
+                reason = result.get("message") or result.get("error") or "unknown reason"
+                line = f"{noun} of request #{request_id} did NOT complete: {reason}"
             self.mutation_log.append(line)
         else:  # cancel_leave
             request_id = args.get("request_id")
@@ -526,6 +556,28 @@ class AgentLoop:
             return {"holidays": await browser_tools.read_holidays(self.page)}
         if name == "apply_leave":
             return await self._apply_leave_with_gates(args)
+
+        if name in ("read_pending_approvals", "approve_leave", "reject_leave"):
+            # Enforcement, not decoration. schemas_for_role already keeps these
+            # out of an employee's tool list, but that is a hint to the model,
+            # and a prompt rule is not enforcement. Without this check a
+            # non-manager reaches _ensure_on(page, "approvals"), where the nav
+            # link does not render, falls through to a raw goto, and fails with
+            # an opaque navigation timeout instead of a legible refusal.
+            if not is_manager(self.user_role):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"'{name}' is only available to managers, and you are signed in as "
+                        f"{self.user_name} ({self.user_role}). Tell the user you cannot "
+                        "approve or reject leave from this account, and finish."
+                    ),
+                }
+            if name == "read_pending_approvals":
+                return {"approvals": await browser_tools.read_pending_approvals(self.page)}
+            return await self._decide_leave_with_gate(
+                args, approve=(name == "approve_leave")
+            )
 
         raise ValueError(f"Unknown tool '{name}'")
 
@@ -706,6 +758,158 @@ class AgentLoop:
                 "otherwise call ask_user again for a clear yes or no."
             ),
         }
+
+    async def _decide_leave_with_gate(
+        self, args: Dict[str, Any], approve: bool
+    ) -> Dict[str, Any]:
+        """Approve or reject someone else's leave, through three gates.
+
+        This is the only tool whose effect lands on a person who is not in the
+        conversation: it changes an employee's leave record and their balance,
+        and they never see the confirmation. That asymmetry is why every fact
+        in the confirmation is read from the live queue rather than taken from
+        the model's arguments - the model supplies a request id and nothing
+        else, so it cannot misdescribe what is about to happen.
+
+          1. completeness - a rejection carries a note              (BUG-011)
+          2. grounding    - the note is the manager's own words     (BUG-015)
+          3. existence    - the id is really in this manager's queue(BUG-013)
+          4. confirmation - the human approves the exact request    (BUG-005)
+        """
+        request_id = args["request_id"]
+        note = args.get("note")
+        verb = "approve" if approve else "reject"
+
+        # A rejection lands on the employee's record with no explanation
+        # unless the manager gives one, so treat a missing note exactly as
+        # apply_leave treats a missing reason. Approval notes stay optional.
+        if not approve and not str(note or "").strip():
+            return {
+                "ok": False,
+                "confirmed": False,
+                "needs": ["note"],
+                "message": (
+                    "Cannot reject a request without a note explaining why - it goes onto "
+                    "the employee's record. Call ask_user to ask the manager for their "
+                    "reason, then call reject_leave again with it. Do not invent one. "
+                    "Nothing has been rejected."
+                ),
+            }
+
+        # BUG-015, applied to the decision note: a note that is present is not
+        # a note the manager actually gave. The employee reads this.
+        if note and not _reason_is_grounded(str(note), self.user_texts):
+            return {
+                "ok": False,
+                "confirmed": False,
+                "needs": ["note"],
+                "message": (
+                    f'You wrote the note "{note}", but the user never said that. Do not '
+                    f"invent a reason for {verb}ing someone's leave. Call ask_user to ask "
+                    f"what the note should say, then call {verb}_leave again using their "
+                    "words. Nothing has been decided."
+                ),
+            }
+
+        # BUG-013, applied to approvals: never take a confirmation for a
+        # decision that cannot happen. The queue is also the only trustworthy
+        # source of the request's real details.
+        queue = await browser_tools.read_pending_approvals(self.page)
+        match = next((row for row in queue if row["id"] == request_id), None)
+        if match is None:
+            # BUG-014: generated here, from the real queue, and shown to the
+            # user directly - the model reliably paraphrases "which requests
+            # are actually pending?" into something the user cannot act on.
+            explanation = self._explain_missing_approval(request_id, queue, verb)
+            reply = await self._ask(explanation)
+            return {
+                "ok": False,
+                "confirmed": False,
+                "shown_to_user": explanation,
+                "user_reply": reply,
+                "message": (
+                    f"Request #{request_id} is not in your pending queue, so nothing was "
+                    f'{verb}ed. The user has already been shown this exact explanation: '
+                    f'"{explanation}" They replied: "{reply}". Do not repeat the '
+                    "explanation back to them - act on their reply."
+                ),
+            }
+
+        question = self._build_decision_confirmation(match, approve, note)
+        verdict, reply = await self._confirm(question)
+        if verdict == "yes":
+            return await browser_tools.decide_leave(
+                self.page, request_id, approve, note
+            )
+        if verdict == "no":
+            return {
+                "ok": False,
+                "message": f"Decision aborted: user did not confirm {verb}ing #{request_id}.",
+            }
+        # BUG-006: neither a clear yes nor a clear no. Surface it verbatim
+        # rather than guessing - on this path a guess decides someone's leave.
+        return {
+            "ok": False,
+            "confirmed": False,
+            "message": (
+                f'The user did not give a plain yes/no - they replied: "{reply}". '
+                f"Request #{request_id} has NOT been {verb}ed. Read their reply: if it "
+                f"supplies a note or changes which request they mean, call the right tool "
+                "again with that information; otherwise call ask_user for a clear yes or no."
+            ),
+        }
+
+    def _explain_missing_approval(self, request_id: int, queue: list, verb: str) -> str:
+        """Say which requests really are awaiting a decision.
+
+        A bare "request #12 not found" leaves the manager with no next move,
+        and the model cannot be trusted to list the queue accurately from the
+        tool result (BUG-014) - so the list is built here and shown directly.
+        """
+        if not queue:
+            return (
+                f"I could not {verb} request #{request_id} - there is nothing waiting for "
+                "your decision at the moment. Nothing has been changed. Is there something "
+                "else you would like to do?"
+            )
+
+        lines = [
+            f"I could not {verb} request #{request_id} - it is not in your pending queue. "
+            "It may already have been decided, or it may belong to someone who does not "
+            "report to you.",
+            "",
+            "These are the requests waiting for your decision:",
+        ]
+        for row in queue:
+            when = _safe_range(row.get("start_date"), row.get("end_date"), row.get("dates"))
+            lines.append(
+                f"  • #{row['id']} - {row.get('employee') or 'Unknown'}, "
+                f"{row.get('type') or 'Leave'} on {when}"
+            )
+        lines.append("")
+        lines.append("Nothing has been changed. Which one did you mean?")
+        return "\n".join(lines)
+
+    def _build_decision_confirmation(
+        self, row: Dict[str, Any], approve: bool, note: Optional[str]
+    ) -> str:
+        """Build the confirmation entirely from the live queue row.
+
+        Not one fact here comes from the model's arguments except the request
+        id it looked up, so the manager is always shown what the system is
+        really about to do rather than what the model believes it is doing.
+        """
+        when = _safe_range(row.get("start_date"), row.get("end_date"), row.get("dates"))
+        employee = row.get("employee") or "an employee"
+        leave_type = row.get("type") or "leave"
+        days = row.get("days")
+        days_text = f"{days} " if days else ""
+        note_text = f' with the note: "{note}"' if note else " with no note"
+        return (
+            f"You're about to {'APPROVE' if approve else 'REJECT'} request #{row['id']} — "
+            f"{employee}'s {leave_type}, {days_text}on {when}{note_text}. "
+            f"This changes {employee}'s leave record and balance. Confirm? (yes/no)"
+        )
 
     def _explain_validation_errors(
         self, errors: list, leave_type: str, start_iso: str, end_iso: str

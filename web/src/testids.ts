@@ -1,8 +1,8 @@
 /**
  * Every element the browser agent touches carries one of these data-testid
  * values. This file is the single source of truth for that contract - the
- * Playwright tools in agent/tools/browser_tools.py reference the same
- * strings, so the two sides can never silently drift apart.
+ * Playwright tools in agent/browser.py reference the same strings, so the
+ * two sides can never silently drift apart.
  */
 
 export const testids = {
@@ -41,6 +41,9 @@ export const testids = {
   approvalRow: (id: number) => `approval-row-${id}`,
   approvalApprove: (id: number) => `approval-approve-${id}`,
   approvalReject: (id: number) => `approval-reject-${id}`,
+  approvalNote: (id: number) => `approval-note-${id}`,
+  approvalSuccess: "approval-success",
+  approvalError: "approval-error",
 
   holidayList: "holiday-list",
 } as const;
