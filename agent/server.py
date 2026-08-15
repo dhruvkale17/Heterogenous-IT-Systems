@@ -33,6 +33,7 @@ CONSOLE_HTML = Path(__file__).resolve().parent / "console" / "index.html"
 WEB_URL = os.getenv("LMS_WEB_URL", "http://localhost:5173")
 API_URL = f"http://localhost:{os.getenv('LMS_API_PORT', '8010')}"
 AUTH_TIMEOUT = int(os.getenv("AUTH_TIMEOUT_SECONDS", "180"))
+NEXTCLOUD_URL = os.getenv("NEXTCLOUD_URL", "http://localhost:8080")
 
 app = FastAPI(title="Browser Agent Console")
 TRACES_DIR.mkdir(exist_ok=True)
@@ -98,6 +99,7 @@ class ConnectionSession:
                     user_name=me["full_name"],
                     user_role=me["role"],
                     screenshots_dir=TRACES_DIR / run_id / "screenshots",
+                    ncal_base_url=NEXTCLOUD_URL,
                 )
                 await loop.run(text)
             except AuthTimeoutError as e:

@@ -21,9 +21,11 @@ Budgets: AGENT_MAX_STEPS per task, AGENT_MAX_RETRIES per tool.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
+import time
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional
@@ -36,6 +38,8 @@ from . import prompt as prompt_mod
 from .dates import format_range
 from .events import (
     ASK_USER,
+    AUTH_OK,
+    AWAITING_AUTH,
     ERROR,
     FINAL,
     RETRY,
@@ -48,6 +52,7 @@ from .events import (
 from .llm import LLMClient, LLMError
 from .prompt import TOOL_NAMES, is_manager, required_args, schemas_for_role
 from . import browser as browser_tools
+from ncal.browser import NextcloudBrowser, ToolError as NcalToolError
 
 AskUserFn = Callable[[str], Awaitable[str]]
 
@@ -209,6 +214,7 @@ class AgentLoop:
         user_name: str,
         user_role: str,
         screenshots_dir: Path,
+        ncal_base_url: str,
         max_steps: Optional[int] = None,
         max_retries: Optional[int] = None,
         llm: Optional[LLMClient] = None,
@@ -223,6 +229,19 @@ class AgentLoop:
         self.max_retries = max_retries or int(os.getenv("AGENT_MAX_RETRIES", "3"))
         self.llm = llm or LLMClient()
         self.user_texts: list[str] = []  # replaced per run(); see last_user_text
+        # Same browser/page as the LMS - one SSO login covers both apps in
+        # the common case (see ncal/browser.py's from_existing_page
+        # docstring). It is NOT guaranteed to still be valid by the time a
+        # calendar tool actually runs though: the LMS's own session cookie
+        # (replayed from storage_state.json on every task, per
+        # AgentBrowser.ensure_authenticated) can outlive Nextcloud's
+        # independently-expiring session, and nothing re-checks Nextcloud
+        # specifically - confirmed live, a stale Nextcloud session left the
+        # page stuck on Nextcloud's login/404 pages while the LMS side
+        # looked completely fine. _ensure_ncal_authenticated() is the fix:
+        # checked lazily, right before the first calendar tool use per run.
+        self.ncal = NextcloudBrowser.from_existing_page(page, ncal_base_url)
+        self._ncal_authed = False
 
     @property
     def last_user_text(self) -> str:
@@ -267,6 +286,10 @@ class AgentLoop:
         retry_counts: Dict[str, int] = {}
         step = 0
         screenshot_seq = 0
+        # Re-checked once per run, not once per connection - same cadence as
+        # the LMS's own ensure_authenticated, which re-validates every task
+        # rather than trusting a session stays good indefinitely.
+        self._ncal_authed = False
         self.last_messages = messages  # exposed for tests to inspect the transcript
         self.mutation_log: list[str] = []  # ground-truth record, built from tool results only
         self.mutation_failures = 0  # how many of those did not succeed
@@ -530,6 +553,47 @@ class AgentLoop:
         )
         return final_text
 
+    async def _ensure_ncal_authenticated(self) -> None:
+        """Lazily confirm the shared browser session is actually signed into
+        Nextcloud, before the first calendar tool use each run.
+
+        Not a given just because the LMS side already checked out fine this
+        run (see the comment on self._ncal_authed in __init__ for why) -
+        confirmed live, a stale Nextcloud session left every calendar tool
+        call failing against Nextcloud's own login/404 pages while
+        /api/auth/me kept validating the LMS session as if nothing were
+        wrong. Same shape as AgentBrowser.ensure_authenticated: navigate to
+        the real login page, wait for a human to sign in, poll for success.
+        """
+        if self._ncal_authed:
+            return
+        if await self.ncal.is_signed_in():
+            self._ncal_authed = True
+            return
+
+        timeout_seconds = int(os.getenv("AUTH_TIMEOUT_SECONDS", "180"))
+        await self.page.goto(f"{self.ncal.base_url}/login")
+        await self.emitter.emit(
+            AWAITING_AUTH,
+            {
+                "message": (
+                    "Your Nextcloud session has expired - waiting for you to sign in "
+                    "again in the browser window…"
+                ),
+                "timeout_seconds": timeout_seconds,
+            },
+        )
+
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if await self.ncal.is_signed_in():
+                await self.emitter.emit(AUTH_OK, {"user": {"app": "nextcloud"}})
+                self._ncal_authed = True
+                return
+            await asyncio.sleep(0.5)
+
+        raise TimeoutError(f"No successful Nextcloud sign-in detected within {timeout_seconds}s.")
+
     async def _dispatch(self, name: str, args: Dict[str, Any], screenshot_seq: int) -> Dict[str, Any]:
         if name == "ask_user":
             answer = await self._ask(args["question"])
@@ -556,6 +620,17 @@ class AgentLoop:
             return {"holidays": await browser_tools.read_holidays(self.page)}
         if name == "apply_leave":
             return await self._apply_leave_with_gates(args)
+
+        if name == "list_events":
+            await self._ensure_ncal_authenticated()
+            try:
+                events = await self.ncal.list_events(args.get("range") or "today")
+            except NcalToolError as e:
+                return {"ok": False, "error": str(e)}
+            return {"ok": True, "events": events}
+        if name == "create_event":
+            await self._ensure_ncal_authenticated()
+            return await self._create_event_with_gate(args)
 
         if name in ("read_pending_approvals", "approve_leave", "reject_leave"):
             # Enforcement, not decoration. schemas_for_role already keeps these
@@ -605,6 +680,92 @@ class AgentLoop:
                 f'The user did not give a plain yes/no - they replied: "{reply}". '
                 "Nothing has been cancelled yet. Read their reply: if it changes what "
                 "should happen, act on it; otherwise call ask_user again for a clear yes or no."
+            ),
+        }
+
+    async def _create_event_with_gate(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Create a calendar event through three gates: completeness,
+        grounding, confirmation - the same shape as _cancel_leave_with_gate,
+        not _apply_leave_with_gates' full five stages, because there is no
+        dry-run/pre-flight endpoint for calendar the way validate_leave
+        exists for the LMS.
+        """
+        required = ("title", "date", "start_time", "end_time")
+        missing = [f for f in required if not str(args.get(f) or "").strip()]
+        if missing:
+            return {
+                "ok": False,
+                "confirmed": False,
+                "needs": missing,
+                "message": (
+                    f"Cannot ask the user to confirm yet - still missing: "
+                    f"{', '.join(missing)}. Call ask_user to get the missing detail(s), then "
+                    "call create_event again with everything filled in. Do not invent a value. "
+                    "Nothing has been created."
+                ),
+            }
+
+        title = str(args["title"])
+        description = args.get("description")
+        # Same rule as a leave reason (BUG-015): the model inventing a
+        # plausible title/description is worse than it inventing nothing,
+        # because this goes straight onto the user's real calendar.
+        if not _reason_is_grounded(title, self.user_texts):
+            return {
+                "ok": False,
+                "confirmed": False,
+                "needs": ["title"],
+                "message": (
+                    f'You wrote the title "{title}", but the user never said that. Do not '
+                    "invent or assume an event title. Call ask_user to ask what the event "
+                    "should be called, then call create_event again using the words they give "
+                    "you. Nothing has been created."
+                ),
+            }
+        if description and not _reason_is_grounded(str(description), self.user_texts):
+            return {
+                "ok": False,
+                "confirmed": False,
+                "needs": ["description"],
+                "message": (
+                    f'You wrote the description "{description}", but the user never said that. '
+                    "Do not invent one. Call ask_user for the description, or call create_event "
+                    "again with description omitted if the user did not give one. Nothing has "
+                    "been created."
+                ),
+            }
+
+        date_str, start_time, end_time = args["date"], args["start_time"], args["end_time"]
+        desc_text = f' — "{description}"' if description else ""
+        question = (
+            f'You\'re about to create the calendar event "{title}" on {date_str} from '
+            f"{start_time} to {end_time}{desc_text}. Confirm? (yes/no)"
+        )
+        verdict, reply = await self._confirm(question)
+        if verdict == "yes":
+            try:
+                return await self.ncal.create_event(
+                    title=title,
+                    date=date_str,
+                    start_time=start_time,
+                    end_time=end_time,
+                    description=description,
+                )
+            except NcalToolError as e:
+                return {"ok": False, "error": str(e)}
+        if verdict == "no":
+            return {"ok": False, "message": "Event creation aborted: user did not confirm."}
+        # BUG-006: not a plain yes/no - surface the actual reply instead of
+        # guessing. Nothing has been created.
+        return {
+            "ok": False,
+            "confirmed": False,
+            "message": (
+                f'The user did not give a plain yes/no - they replied: "{reply}". '
+                "Nothing has been created yet. Read their reply: if it supplies missing "
+                "information or a correction, call create_event again with that included so "
+                "the confirmation is asked again correctly; otherwise call ask_user again for "
+                "a clear yes or no."
             ),
         }
 

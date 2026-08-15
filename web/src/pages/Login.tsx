@@ -4,6 +4,8 @@ import { Navigate } from "react-router-dom";
 import { useAuth } from "../AuthContext";
 import { testids } from "../testids";
 
+const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8010";
+
 export default function Login() {
   const { user, login } = useAuth();
   const [email, setEmail] = useState("");
@@ -63,6 +65,12 @@ export default function Login() {
         <button data-testid={testids.loginSubmit} type="submit" disabled={submitting}>
           {submitting ? "Signing in…" : "Sign in"}
         </button>
+
+        <div className="auth-divider">or</div>
+
+        <a className="sso-link" href={`${API_BASE_URL}/api/auth/oidc/login`}>
+          Sign in with Nextcloud
+        </a>
 
         <div className="demo-hint">
           Demo accounts: alice@corp.com · bob@corp.com · maya@corp.com (manager) — password

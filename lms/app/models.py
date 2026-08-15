@@ -31,7 +31,9 @@ class User(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     email: str = Field(index=True, unique=True)
     full_name: str
-    password_hash: str
+    # None for a user auto-provisioned via Nextcloud SSO, who has never set
+    # an LMS password and signs in only through that flow.
+    password_hash: Optional[str] = None
     role: Role = Field(default=Role.employee)
     manager_id: Optional[int] = Field(default=None, foreign_key="user.id")
 

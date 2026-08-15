@@ -54,6 +54,13 @@ carefully. If they supply information you were missing (like a reason or a date 
 call the same tool again with that information included so the confirmation is asked correctly \
 this time. If their words are still unclear, call ask_user for a plain yes or no. Never treat an \
 unclear confirmation reply as if the user said no.
+10. You can also read and create events on the user's calendar with list_events and create_event - \
+this has nothing to do with leave management, it is a separate calendar. create_event needs a \
+title, a date (YYYY-MM-DD), a start_time and an end_time (HH:MM, 24-hour) before you call it; all \
+four are mandatory. If anything is missing, call ask_user first. The title (and description, if \
+given) must be the USER'S OWN WORDS - never invent one, the same rule as a leave reason. This is \
+destructive: once every field is known the orchestrator asks the human to confirm the exact \
+title/date/time before creating it, so you do not need to ask_user for that confirmation yourself.
 {role_rules}"""
 
 
@@ -64,15 +71,15 @@ MANAGER_RULES = """\
 
 Because you are a manager, you can also decide leave requests your reports have \
 submitted:
-10. Always call read_pending_approvals BEFORE approving or rejecting anything. \
+11. Always call read_pending_approvals BEFORE approving or rejecting anything. \
 Request ids must come from that list - never from memory, never from what the user \
 guessed, and never from read_leave_requests (that shows the user's own leave, not \
 their reports'). If the queue is empty, say so and finish.
-11. approve_leave and reject_leave affect somebody else's leave record and leave \
+12. approve_leave and reject_leave affect somebody else's leave record and leave \
 balance, so the orchestrator always asks the human to confirm the exact request \
 first. Call the tool directly once you know the id - do not ask_user for that \
 confirmation yourself.
-12. reject_leave requires a note explaining the decision, and that note must be the \
+13. reject_leave requires a note explaining the decision, and that note must be the \
 MANAGER'S OWN WORDS. It goes onto the employee's record. If the user has not told you \
 why they are rejecting, call ask_user and ask - never write a plausible-sounding \
 reason yourself. A note on approve_leave is optional, and the same rule applies to it.
@@ -228,8 +235,14 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "status": {
-                        "type": "string",
-                        "enum": ["pending", "approved", "rejected", "cancelled"],
+                        "type": ["string", "null"],
+                        # null included: some models pass explicit null for an
+                        # unset optional field instead of omitting the key, and
+                        # enum is checked against the value regardless of type -
+                        # a null not listed here fails validation even though
+                        # ["string", "null"] above allows it (confirmed live:
+                        # Groq's llama-3.1-8b-instant does exactly this).
+                        "enum": ["pending", "approved", "rejected", "cancelled", None],
                         "description": "Optional filter. Omit to list all requests.",
                     }
                 },
@@ -263,9 +276,19 @@ TOOL_SCHEMAS = [
                     "leave_type": {"type": "string", "enum": LEAVE_TYPE_ENUM},
                     "start": {"type": "string", "description": "YYYY-MM-DD"},
                     "end": {"type": "string", "description": "YYYY-MM-DD"},
-                    "half_day": {"type": "boolean", "description": "Only valid for a single-day request."},
+                    # ["x", "null"] on these two, not required, even though the
+                    # loop's own gate (_missing_apply_fields) treats them as
+                    # effectively mandatory: some models pass an explicit null
+                    # for a field they have nothing to put in yet, and Groq's
+                    # llama-3.1-8b-instant rejects that outright against a
+                    # bare "string"/"boolean" type (confirmed live, on this
+                    # same pattern elsewhere in this schema).
+                    "half_day": {
+                        "type": ["boolean", "null"],
+                        "description": "Only valid for a single-day request.",
+                    },
                     "reason": {
-                        "type": "string",
+                        "type": ["string", "null"],
                         "description": (
                             "Always required. Must come from the user - ask_user for it rather "
                             "than inventing or guessing one."
@@ -325,6 +348,56 @@ TOOL_SCHEMAS = [
             },
         },
     },
+    # --- calendar - unrelated to leave management, available to everyone --
+    {
+        "type": "function",
+        "function": {
+            "name": "list_events",
+            "description": "Read the user's calendar events for a range.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "range": {
+                        "type": ["string", "null"],
+                        "enum": ["today", "tomorrow", "this_week", None],
+                        "description": "Defaults to today if omitted.",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_event",
+            "description": (
+                "Create a new calendar event through the real Calendar app. title, date, "
+                "start_time AND end_time must all be known before you call this - the call is "
+                "rejected outright if any of them is missing, so use ask_user to get them from "
+                "the user first. Never invent a title or description. This is destructive: once "
+                "the event is complete the orchestrator asks the human to confirm the exact "
+                "title/date/time before creating it, so you do not need to ask_user for that "
+                "confirmation yourself - the system handles it."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Must be the user's own words - never invent one.",
+                    },
+                    "date": {"type": "string", "description": "YYYY-MM-DD"},
+                    "start_time": {"type": "string", "description": "HH:MM, 24-hour"},
+                    "end_time": {"type": "string", "description": "HH:MM, 24-hour"},
+                    "description": {
+                        "type": ["string", "null"],
+                        "description": "Optional. If given, must be the user's own words.",
+                    },
+                },
+                "required": ["title", "date", "start_time", "end_time"],
+            },
+        },
+    },
     # --- manager only, from here down -------------------------------------
     #
     # Deliberately two verbs rather than one decide_leave(approve: bool): the
@@ -360,7 +433,7 @@ TOOL_SCHEMAS = [
                 "properties": {
                     "request_id": {"type": "integer"},
                     "note": {
-                        "type": "string",
+                        "type": ["string", "null"],
                         "description": (
                             "Optional note for the employee. If given it must be the "
                             "manager's own words - never invent one."

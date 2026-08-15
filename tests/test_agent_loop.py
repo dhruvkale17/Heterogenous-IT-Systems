@@ -93,6 +93,7 @@ def make_loop(page, script, ask_user_fn=None, **kw):
         user_name="Alice Chen",
         user_role="employee",
         screenshots_dir=SCRATCH / "shots",
+        ncal_base_url=os.getenv("NEXTCLOUD_URL", "http://localhost:8080"),
         llm=llm,
         **kw,
     ), llm

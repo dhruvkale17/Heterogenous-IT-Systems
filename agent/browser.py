@@ -238,6 +238,20 @@ async def goto_page(page: Page, target: str) -> Dict[str, Any]:
     else:
         await page.goto(f"{_origin(page)}{PAGE_PATHS[target]}")
     await page.wait_for_url(f"**{PAGE_PATHS[target]}", timeout=10_000)
+    # wait_for_url only confirms the client-side route changed, not that the
+    # page's own data fetch (e.g. GET /api/leaves) has finished - every
+    # read_* tool queries the DOM immediately after this returns, and could
+    # legitimately see zero rows while that fetch is still in flight
+    # (confirmed live: read_leave_requests returned [] once, then 16 items
+    # on an identical retry). networkidle catches the fetch actually
+    # settling; confirmed live against this Vite dev server that its HMR
+    # websocket does not block it (resolved in <1s), so this stays cheap.
+    # Not a hard failure if it doesn't settle in time - that's exactly the
+    # no-wait behavior this replaces, so falling through is no worse.
+    try:
+        await page.wait_for_load_state("networkidle", timeout=5_000)
+    except Exception:
+        pass
     return {"ok": True, "page": target}
 
 
