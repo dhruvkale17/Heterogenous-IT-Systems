@@ -134,10 +134,19 @@ Two conventions exist specifically to serve the agent:
 | `read_leave_requests` | read | Returns ISO dates **and** display text |
 | `read_holidays` | read | Via API (not surfaced in the SPA) |
 | `apply_leave` | **mutation** | Fills and submits the real form |
-| `cancel_leave` | **mutation** | Clicks Cancel, confirms dialog |
+| `cancel_leave` | **mutation** | By id **or by date** — the date is resolved against the live list, never asked of the user (BUG-027) |
 | `screenshot` | debug | Real PNG — for humans only |
 | `ask_user` | control | Pauses run, awaits human reply |
 | `finish` | control | Ends run with summary |
+
+**Plus 3 calendar tools** (a separate Nextcloud instance, unrelated to leave):
+
+| Tool | Type | Notes |
+|---|---|---|
+| `list_events` | read | `today \| tomorrow \| this_week` |
+| `create_event` | **mutation** | One event; title grounded in the user's words, and read back before Save (BUG-022) |
+| `delete_event` | **mutation** | Exact title only; re-reads the day and refuses to claim success while the event is still there (BUG-023) |
+| `block_calendar` | **mutation** | A date range as one multi-day event. Refuses unless leave already covers the range, and **cannot apply for leave itself** (BUG-019) |
 
 **Plus 3 shown only to a manager:**
 
@@ -223,6 +232,14 @@ Every one traces to an observed failure, not speculation.
 | Pre-flight validation | Confirming a request that then fails | BUG-013 |
 | Code-generated explanations | Model paraphrasing away "which request?" | BUG-014 |
 | Reason grounding | Model inventing "Family gathering" | BUG-015 |
+| **Confirmation ledger** | Re-asking the human after a browser flake | BUG-018 |
+| **Post-write failures never auto-retried** | Duplicate event from a retried Save | BUG-018 |
+| **Leave precondition on `block_calendar`** | Applying for leave the user never asked for | BUG-019 |
+| **Pre-save field read-back** | Saving a title the human never confirmed | BUG-022 |
+| **Delete verified against the page** | Reporting a deletion that never happened | BUG-023 |
+| **Forced re-fetch before reads** | Acting on a list missing rows written since render | BUG-025 |
+| **Filter values normalised or refused** | An unusable filter reading as "you have nothing" | BUG-026 |
+| **Date→id resolved in code** | Demanding an internal id the user never sees | BUG-027 |
 | **Manager role check in `_dispatch`** | An employee reaching an approval verb | design |
 | **Approval existence check** | Confirming a decision on a request not in the queue | design (BUG-013 pattern) |
 | **Decision-note grounding** | Model inventing why someone's leave was refused | design (BUG-015 pattern) |

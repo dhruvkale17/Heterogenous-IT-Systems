@@ -128,9 +128,28 @@ async def test_apply_leave_surfaces_validation_error(authed_browser):
 
 @pytest.mark.asyncio
 async def test_cancel_already_started_leave_is_rejected(authed_browser):
-    # Seed data request #1 (Alice) is already in the past.
+    """Needs a leave that has already begun, which cannot be created through
+    the app: backdating is refused for everything except sick leave, and the
+    rule under test only bites once a request is approved as well.
+
+    So this depends on the seeder's past-dated approved request - a real
+    dependency, previously hidden behind the hardcoded id 1. If the leave
+    table has been emptied (a deliberate reset, say) there is nothing here to
+    exercise, and saying so is more honest than failing as though the product
+    had broken.
+    """
     page = authed_browser.page
-    result = await browser_tools.cancel_leave(page, 1)
+    today = date.today().isoformat()
+    rows = await browser_tools.read_leave_requests(page)
+    started = [
+        r
+        for r in rows
+        if r.get("status") == "approved" and (r.get("start_date") or "9999-99-99") < today
+    ]
+    if not started:
+        pytest.skip("no already-started approved leave on this database - reseed to cover this")
+
+    result = await browser_tools.cancel_leave(page, started[0]["id"])
     assert result["ok"] is False
     assert "cancel" in result["error"].lower()
 

@@ -236,6 +236,11 @@ def make_loop(page, script, ask_user_fn=None, role="manager", name="Maya Rodrigu
             user_name=name,
             user_role=role,
             screenshots_dir=SCRATCH / "shots",
+            # Required since the Nextcloud work gave AgentLoop a calendar
+            # session. Nothing in this file touches the calendar, but the
+            # constructor needs it - without it every test here died at
+            # construction with a TypeError instead of testing an approval.
+            ncal_base_url=os.getenv("NEXTCLOUD_URL", "http://localhost:8080"),
             llm=llm,
             **kw,
         ),
@@ -561,8 +566,13 @@ def test_manager_tools_are_hidden_from_employees():
 
     assert MANAGER_TOOL_NAMES & employee == set()
     assert MANAGER_TOOL_NAMES <= manager
-    assert len(employee) == 9
-    assert len(manager) == 12
+    # Stated as a relationship, not two magic numbers. The counts were 9/12
+    # when only leave tools existed; the calendar work made them 11/14 and
+    # then 12/15, and the literals silently went stale each time without
+    # catching anything a wrong count would have caught. What actually
+    # matters is that the two lists differ by exactly the manager tools.
+    assert manager - employee == MANAGER_TOOL_NAMES
+    assert employee == manager - MANAGER_TOOL_NAMES
 
 
 def test_manager_rules_only_reach_a_managers_prompt():

@@ -1,4 +1,4 @@
-<title>Leave Agent Console</title>
+<title>Browser Agent Console</title>
 <style>
   :root {
     --bg: #0f1115;
@@ -29,6 +29,12 @@
     gap: 16px;
   }
   header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  header .systems {
+    font-size: 12px;
+    color: var(--dim);
+    padding-left: 16px;
+    border-left: 1px solid var(--border);
+  }
   header .status { font-size: 12px; color: var(--dim); }
   header label { font-size: 12px; color: var(--dim); margin-left: auto; display: flex; gap: 6px; align-items: center; }
   .layout { flex: 1; display: flex; min-height: 0; }
@@ -73,6 +79,9 @@
 
   .t-retry .trace-label { color: var(--amber); }
   .t-error .trace-label { color: var(--red); }
+  /* A tool that reported ok:false read as a success: the row kept the default
+     colour and a green tick, with only the word "failed" to contradict it. */
+  .t-failed .trace-label { color: var(--amber); }
   .t-final .trace-label { color: var(--green); font-weight: 600; }
   .t-auth_ok .trace-label { color: var(--green); }
   .t-awaiting_auth .trace-label { color: var(--amber); }
@@ -81,7 +90,12 @@
 </style>
 
 <header>
-  <h1>Leave Agent Console</h1>
+  <h1>Browser Agent Console</h1>
+  <!-- Names the systems the agent can actually operate. The console used to
+       be called "Leave Agent Console", which stopped being true once the
+       calendar was wired in and left the UI claiming a narrower scope than
+       the tool list it was driving. -->
+  <span class="systems" id="systems">Leave Management · Nextcloud Calendar</span>
   <span class="status" id="status">connecting…</span>
   <label><input type="checkbox" id="forceReauth" /> Force re-authentication next task</label>
 </header>
@@ -91,7 +105,7 @@
     <div class="pane-title">Chat</div>
     <div class="scroll" id="chat"></div>
     <div class="composer" id="composer">
-      <input id="input" type="text" placeholder="Ask the agent to do something, e.g. &quot;Apply for 2 days annual leave next Monday&quot;" />
+      <input id="input" type="text" placeholder="Ask the agent to do something, e.g. &quot;Apply for 2 days annual leave next Monday&quot; or &quot;What's on my calendar this week?&quot;" />
       <button id="send">Send</button>
     </div>
   </div>
@@ -127,6 +141,27 @@
     final: "🏁",
   };
 
+  // A tool result is only "ok" if it did not explicitly report otherwise.
+  // Read tools return their payload with no `ok` key at all, so absence has
+  // to count as success - but `ok: false` must never be drawn as a tick.
+  function resultSucceeded(payload) {
+    return !(payload && payload.result && payload.result.ok === false);
+  }
+
+  function iconFor(event) {
+    if (event.type === "tool_result" && !resultSucceeded(event.payload)) return "⚠️";
+    return ICONS[event.type] || "•";
+  }
+
+  // Every auth event carries `system`; only the LMS one carries a user.
+  function describeAuth(payload) {
+    const system = payload.system || "the application";
+    const user = payload.user;
+    return user && user.full_name
+      ? `signed in to ${system} as ${user.full_name} (${user.role})`
+      : `signed in to ${system}`;
+  }
+
   function connect() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
     ws = new WebSocket(`${proto}://${location.host}/ws`);
@@ -155,16 +190,14 @@
         return payload.text.slice(0, 100);
       case "tool_call":
         return `call ${payload.tool}(${JSON.stringify(payload.args)})`;
-      case "tool_result": {
-        const ok = payload.result && payload.result.ok !== false;
-        return `${payload.tool} → ${ok ? "ok" : "failed"}`;
-      }
+      case "tool_result":
+        return `${payload.tool} → ${resultSucceeded(payload) ? "ok" : "failed"}`;
       case "retry":
         return `retry ${payload.tool} (attempt ${payload.attempt}): ${payload.reason}`;
       case "awaiting_auth":
         return payload.message;
       case "auth_ok":
-        return `signed in as ${payload.user.full_name} (${payload.user.role})`;
+        return describeAuth(payload);
       case "screenshot":
         return "screenshot captured";
       case "ask_user":
@@ -179,14 +212,15 @@
   }
 
   function renderTrace(event) {
+    const failed = event.type === "tool_result" && !resultSucceeded(event.payload);
     const item = document.createElement("div");
-    item.className = `trace-item t-${event.type}`;
+    item.className = `trace-item t-${event.type}${failed ? " t-failed" : ""}`;
 
     const row = document.createElement("div");
     row.className = "trace-row";
     const dur = event.duration_ms ? `${Math.round(event.duration_ms)}ms` : "";
     row.innerHTML = `
-      <span class="trace-icon">${ICONS[event.type] || "•"}</span>
+      <span class="trace-icon">${iconFor(event)}</span>
       <span class="trace-label"></span>
       <span class="trace-dur">${dur}</span>
     `;
@@ -217,7 +251,7 @@
     composerEl.classList.toggle("replying", on);
     inputEl.placeholder = on
       ? "Type your reply to the agent's question…"
-      : "Ask the agent to do something…";
+      : "Ask the agent to do something across your leave or calendar…";
   }
 
   function handleEvent(event) {
@@ -233,12 +267,17 @@
       addBubble(event.payload.message, "error");
       setReplyMode(false);
     } else if (event.type === "awaiting_auth") {
+      // Not "a browser window has opened": on a re-auth the agent navigates
+      // the window it is already driving, and telling the user to look for a
+      // new one sent them hunting for a window that was never opened.
       addBubble(
-        `${event.payload.message} (a browser window has opened — sign in there)`,
+        `${event.payload.message} (sign in in the agent's browser window)`,
         "agent"
       );
     } else if (event.type === "auth_ok") {
-      addBubble(`Signed in as ${event.payload.user.full_name}. Working on it…`, "agent");
+      const p = event.payload;
+      const who = p.user && p.user.full_name ? ` as ${p.user.full_name}` : "";
+      addBubble(`Signed in to ${p.system || "the application"}${who}. Working on it…`, "agent");
     }
   }
 

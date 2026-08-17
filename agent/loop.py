@@ -22,6 +22,7 @@ Budgets: AGENT_MAX_STEPS per task, AGENT_MAX_RETRIES per tool.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import os
 import re
@@ -35,7 +36,7 @@ from playwright.async_api import Page
 from lms.app.leave_service import calculate_working_days
 
 from . import prompt as prompt_mod
-from .dates import format_range
+from .dates import format_range, parse_iso
 from .events import (
     ASK_USER,
     AUTH_OK,
@@ -52,7 +53,11 @@ from .events import (
 from .llm import LLMClient, LLMError
 from .prompt import TOOL_NAMES, is_manager, required_args, schemas_for_role
 from . import browser as browser_tools
-from ncal.browser import NextcloudBrowser, ToolError as NcalToolError
+from ncal.browser import (
+    EventMayExistError as NcalEventMayExistError,
+    NextcloudBrowser,
+    ToolError as NcalToolError,
+)
 
 AskUserFn = Callable[[str], Awaitable[str]]
 
@@ -77,6 +82,150 @@ def _missing_apply_fields(args: Dict[str, Any]) -> list[str]:
         for field in REQUIRED_APPLY_FIELDS
         if args.get(field) is None or not str(args.get(field)).strip()
     ]
+
+
+# The blocking event's identity is fixed here rather than taken from the
+# model. "Blocking a range" has no user-supplied title to ground against, and
+# letting the model name it would either invent something (rejected) or force
+# a pointless extra question. 00:00-23:55 rather than an all-day flag because
+# the editor's time picker only offers 5-minute steps, so 23:55 is the latest
+# selectable minute - the span still covers every day in the range end to end.
+BLOCK_EVENT_TITLE = "On leave"
+BLOCK_START_TIME = "00:00"
+BLOCK_END_TIME = "23:55"
+
+
+LEAVE_STATUSES = ("pending", "approved", "rejected", "cancelled")
+
+# Ways a model spells "no filter" when it should have omitted the field or
+# sent JSON null. "None" is Python's repr leaking through the model's own
+# formatting, and it is the one that actually bit (BUG-026).
+_NULLISH_FILTERS = {"", "none", "null", "all", "any", "undefined", "n/a"}
+
+
+def _normalize_status_filter(raw: Any) -> tuple:
+    """Interpret read_leave_requests' optional status filter.
+
+    Returns (status, error). `status` is a real status or None for "no
+    filter"; `error` is a message when the value cannot mean anything.
+
+    This exists because the filter used to be passed through untouched into a
+    string comparison, so an unusable value matched no rows and produced an
+    empty list - indistinguishable from a genuinely empty account. Confirmed
+    live: the model sent the string "None", every row was filtered out, and
+    the agent told the user "there are currently no leave requests on file for
+    you" while a pending request sat in the database. A filter that cannot be
+    honoured has to fail loudly; silence here becomes a false statement of
+    fact to the user.
+    """
+    if raw is None:
+        return None, None
+    text = str(raw).strip()
+    if text.lower() in _NULLISH_FILTERS:
+        return None, None
+    if text.lower() in LEAVE_STATUSES:
+        return text.lower(), None
+    return None, (
+        f"'{raw}' is not a leave status. Use one of {', '.join(LEAVE_STATUSES)}, or omit "
+        "the field entirely to list every request. Nothing was read - do not treat this "
+        "as an empty list."
+    )
+
+
+# Sentences that talk ABOUT the exchange rather than answering it. Observed
+# verbatim in live finals: "The user's original request has been completed.",
+# "The user confirmed with yes after a clarification step, and the deletion
+# was completed successfully." None of it is information the user lacks - they
+# were there - and it pushes the actual answer down the message (BUG-035).
+_META_SENTENCE = re.compile(
+    r"^\s*(the user(?:'s)?\b|i (?:have |then |now )?(?:displayed|showed|retrieved|completed)\b"
+    r"|displayed\b|this (?:completes|fulfils|fulfills)\b|the (?:request|task) (?:has been|was)\b)",
+    re.I,
+)
+
+
+def _plain_text(text: str) -> str:
+    """Drop process narration, keep the answer.
+
+    A blunt instrument on purpose: it removes whole sentences that open by
+    describing the interaction, and leaves everything else exactly as the
+    model wrote it. Rewriting the model's prose in code would be worse - the
+    parts worth keeping are the parts we cannot generate.
+
+    If that leaves nothing, the original stands: an empty reply is a far
+    worse failure than a wordy one.
+    """
+    if not text:
+        return text
+
+    def is_noise(sentence: str) -> bool:
+        # Only drop narration that carries nothing else. A sentence naming a
+        # date, a time or a title is answering the question even if it opens
+        # clumsily ("Displayed the user's events for August: ..."), and
+        # deleting it would take the answer with it.
+        if not _META_SENTENCE.match(sentence):
+            return False
+        # A digit or a genuinely quoted span counts as content. A bare
+        # apostrophe does not - "the user's request has been completed" is
+        # pure narration, and matching on the ' in "user's" kept it alive.
+        return not re.search(r"\d|[\"“”]|'[^']{2,}'", sentence)
+
+    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+    kept = [s for s in sentences if s.strip() and not is_noise(s)]
+    cleaned = " ".join(kept).strip()
+    return cleaned or text.strip()
+
+
+def _times_from_display(shown: str) -> Optional[tuple]:
+    """"12:00 PM - 2:00 PM" -> ("12:00", "14:00"), or None if unreadable.
+
+    The grid renders times for humans; a move has to write them back as
+    24-hour values. Returning None rather than guessing keeps a half-read
+    time from silently relocating an event to the wrong hour.
+    """
+    found = re.findall(r"(\d{1,2})(?::(\d{2}))?\s*([APap][Mm])?", shown or "")
+    parts = [f for f in found if f[0] != ""]
+    if len(parts) < 2:
+        return None
+
+    out = []
+    for hour_s, minute_s, meridiem in parts[:2]:
+        hour, minute = int(hour_s), int(minute_s or 0)
+        if meridiem:
+            upper = meridiem.upper()
+            if upper == "PM" and hour != 12:
+                hour += 12
+            elif upper == "AM" and hour == 12:
+                hour = 0
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        out.append(f"{hour:02d}:{minute:02d}")
+    return (out[0], out[1])
+
+
+def _event_signature(
+    title: str,
+    date_str: str,
+    start_time: str,
+    end_time: str,
+    description: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> tuple:
+    """Identity of a calendar event for the confirmation ledger (BUG-018).
+
+    Deliberately covers every field the human is shown in the confirmation
+    question and nothing else: that equivalence is what makes suppressing a
+    second confirmation safe. Change any of them and the signature changes,
+    so the human is asked afresh about the thing that actually differs.
+    """
+    return (
+        title.strip(),
+        date_str,
+        end_date or date_str,
+        start_time,
+        end_time,
+        (description or "").strip(),
+    )
 
 
 # Words that carry no meaning of their own in a leave reason, so a model
@@ -196,12 +345,29 @@ def _classify_confirmation_reply(reply: str) -> str:
     """Three-way, not binary: a reply that's neither a clear yes nor a clear
     no (e.g. "it's a doctor appointment") must not be silently treated as a
     decline - that discards real information the user is trying to give
-    (BUG-006). Returns "yes", "no", or "unclear"."""
+    (BUG-006). Returns "yes", "no", or "unclear".
+
+    Exact matches first, then a near-miss pass for short replies (BUG-032).
+    "ys" is a typo for "yes", not an ambiguity, and treating it as one cost a
+    user three confirmation prompts for one deletion - observed live. The
+    fuzzy pass is deliberately narrow: single short tokens only, so a
+    sentence carrying real information still lands on "unclear" and reaches
+    BUG-006's handling intact. Anything close to BOTH sets stays unclear.
+    """
     normalized = reply.strip().lower()
     if normalized in AFFIRMATIVE:
         return "yes"
     if normalized in NEGATIVE:
         return "no"
+
+    # Only rescue something that was plainly meant to be one word.
+    if len(normalized) <= 5 and normalized.isalpha():
+        near_yes = difflib.get_close_matches(normalized, AFFIRMATIVE, n=1, cutoff=0.75)
+        near_no = difflib.get_close_matches(normalized, NEGATIVE, n=1, cutoff=0.75)
+        if near_yes and not near_no:
+            return "yes"
+        if near_no and not near_yes:
+            return "no"
     return "unclear"
 
 
@@ -242,6 +408,34 @@ class AgentLoop:
         # checked lazily, right before the first calendar tool use per run.
         self.ncal = NextcloudBrowser.from_existing_page(page, ncal_base_url)
         self._ncal_authed = False
+        # Calendar confirmation ledger, per run (BUG-018). A human who has
+        # already approved an exact event should not be asked twice just
+        # because the browser flaked: _event_preconfirmed holds signatures
+        # confirmed by the human whose creation then failed *before* any
+        # write, so an identical retry runs straight through.
+        # _events_created holds signatures that actually landed, so a model
+        # that calls create_event twice gets refused rather than silently
+        # creating a duplicate. Both die with the run - there is no
+        # cross-run memory anywhere in this agent, and consent should not be
+        # the one exception.
+        self._event_preconfirmed: set = set()
+        self._events_created: set = set()
+        # Deletions get the same treatment (BUG-028). Unlike a create, a
+        # failed delete is never ambiguous: delete_event reads the day back,
+        # so "still there" is established fact rather than a maybe. That makes
+        # replaying a confirmed deletion strictly safe - there is no partial
+        # state to worry about, only an action that did or did not happen.
+        self._deletes_confirmed: set = set()
+        # One decision by the user should cost one answer, wherever they
+        # happen to give it (BUG-033). A gate's confirmation and the model's
+        # own ask_user are two channels onto the same question, and they did
+        # not talk to each other: observed live, a user answered "ys", the
+        # gate read it as unclear, the model asked again in its own words,
+        # the user said "yes" - and the gate then asked a THIRD time, because
+        # the yes had gone to ask_user rather than to the gate. Whichever
+        # channel hears the yes now records it against the pending intent.
+        self._pending_confirmation: Optional[tuple] = None
+        self._confirmed_intents: set = set()
 
     @property
     def last_user_text(self) -> str:
@@ -263,7 +457,31 @@ class AgentLoop:
         await self.emitter.emit(ASK_USER, {"question": question})
         reply = await self.ask_user(question)
         self.user_texts.append(reply)
+        # A yes here settles whatever confirmation is outstanding, even when
+        # the model asked the question rather than the gate (BUG-033).
+        if self._pending_confirmation and _classify_confirmation_reply(reply) == "yes":
+            self._confirmed_intents.add(self._pending_confirmation)
+            self._pending_confirmation = None
         return reply
+
+    async def _confirm_intent(self, intent: tuple, question: str) -> tuple:
+        """Confirm `intent`, honouring a yes the user already gave elsewhere.
+
+        Returns (verdict, reply) exactly like _confirm. `intent` identifies
+        the specific action - every field the human is shown - so a yes can
+        only ever settle the thing it was about.
+        """
+        if intent in self._confirmed_intents:
+            return "yes", None
+        self._pending_confirmation = intent
+        verdict, reply = await self._confirm(question)
+        if verdict == "yes":
+            self._confirmed_intents.add(intent)
+        if verdict == "no":
+            # An explicit refusal must not be left outstanding for a later,
+            # unrelated "yes" to pick up.
+            self._pending_confirmation = None
+        return verdict, reply
 
     async def _confirm(self, question: str) -> tuple:
         """Ask for confirmation and classify the answer three ways.
@@ -292,6 +510,7 @@ class AgentLoop:
         self._ncal_authed = False
         self.last_messages = messages  # exposed for tests to inspect the transcript
         self.mutation_log: list[str] = []  # ground-truth record, built from tool results only
+        self._plain_outcomes: list[str] = []  # the subset already phrased for a human
         self.mutation_failures = 0  # how many of those did not succeed
         any_tool_executed = False  # BUG-002 guard: blocks a first-move finish
         nudges_used = 0  # BUG-003 guard: budgeted nudges before bare text ends the run
@@ -355,7 +574,13 @@ class AgentLoop:
                             ),
                         }
                     )
-                    step += 1
+                    # Deliberately does NOT consume a step. A nudge is a
+                    # correction, not progress, and charging the task budget
+                    # for the model's formatting habit shortens every run it
+                    # touches - measured live on nemotron, which opens with
+                    # prose in most runs, sometimes more than once. The loop
+                    # still cannot spin here: nudges_used is capped by
+                    # max_retries just above.
                     continue
                 # Still no tool call after the nudge - treat as final rather
                 # than looping forever.
@@ -462,7 +687,10 @@ class AgentLoop:
         """Append a ground-truth line for apply_leave/cancel_leave, built only
         from the tool's actual result - this is what the ledger in _finish
         reports, regardless of what the model later claims happened."""
-        if name not in ("apply_leave", "cancel_leave", "approve_leave", "reject_leave"):
+        if name not in (
+            "apply_leave", "cancel_leave", "approve_leave", "reject_leave",
+            "create_event", "delete_event", "move_event", "block_calendar",
+        ):
             return
 
         if result.get("confirmed") is False:
@@ -511,6 +739,22 @@ class AgentLoop:
                 reason = result.get("message") or result.get("error") or "unknown reason"
                 line = f"{noun} of request #{request_id} did NOT complete: {reason}"
             self.mutation_log.append(line)
+        elif name in ("create_event", "delete_event", "move_event", "block_calendar"):
+            # Calendar mutations get a plain, user-facing sentence built from
+            # the verified result (BUG-035). It becomes the thing the user
+            # actually reads, so it says what happened and stops - no
+            # "the user confirmed with yes after a clarification step".
+            if result.get("ok"):
+                line = str(result.get("message") or f"{name} succeeded.")
+                # Kept separately from the ledger: the ledger's lines are
+                # audit records ("... - succeeded."), phrased to be checked
+                # rather than read. These are already written for a person,
+                # so they can stand as the reply itself.
+                self._plain_outcomes.append(line)
+            else:
+                reason = result.get("error") or result.get("message") or "unknown reason"
+                line = f"{name} did NOT complete: {reason}"
+            self.mutation_log.append(line)
         else:  # cancel_leave
             request_id = args.get("request_id")
             if result.get("ok"):
@@ -522,6 +766,20 @@ class AgentLoop:
 
         if not result.get("ok"):
             self.mutation_failures += 1
+
+    def _clean_mutation_result(self) -> Optional[str]:
+        """The one verified thing this run did, phrased for the user - or None.
+
+        Only when exactly one mutation happened, it succeeded, and it already
+        carries human wording. Anything messier - a failure, several actions -
+        still needs the model's account plus the ledger, because summarising
+        *that* well is a language problem, not a formatting one.
+        """
+        if self.mutation_failures or len(self.mutation_log) != 1:
+            return None
+        if len(self._plain_outcomes) != 1:
+            return None
+        return self._plain_outcomes[0]
 
     def _ledger_is_worth_showing(self) -> bool:
         """The ledger exists to catch the model misreporting what happened
@@ -542,10 +800,19 @@ class AgentLoop:
         return True
 
     async def _finish(self, model_text: str) -> str:
-        final_text = model_text
-        if self._ledger_is_worth_showing():
+        final_text = _plain_text(model_text)
+        if self._clean_mutation_result() is not None:
+            # One verified mutation, no failures: say what happened and stop.
+            # The model's own version narrated the machinery around the act -
+            # "The user confirmed with yes after a clarification step, and the
+            # deletion was completed successfully" - which tells the user
+            # things they already know and buries the one fact they wanted
+            # (BUG-035). This sentence is built from the tool result, so it is
+            # both shorter and more trustworthy than the paraphrase.
+            final_text = self._clean_mutation_result()
+        elif self._ledger_is_worth_showing():
             ledger = "\n".join(f"- {line}" for line in self.mutation_log)
-            final_text = f"{model_text}\n\nVerified outcome (from system records, not the model's account):\n{ledger}"
+            final_text = f"{final_text}\n\nVerified outcome (from system records, not the model's account):\n{ledger}"
         # The trace keeps the complete record even when the chat text omits
         # it - only the user-facing message is trimmed.
         await self.emitter.emit(
@@ -567,7 +834,7 @@ class AgentLoop:
         """
         if self._ncal_authed:
             return
-        if await self.ncal.is_signed_in():
+        if await self.ncal.is_signed_in_probe():
             self._ncal_authed = True
             return
 
@@ -586,8 +853,13 @@ class AgentLoop:
 
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
-            if await self.ncal.is_signed_in():
-                await self.emitter.emit(AUTH_OK, {"user": {"app": "nextcloud"}})
+            # is_signed_in_probe(), not is_signed_in(): the latter calls
+            # self.page.goto(), which would repeatedly navigate the human
+            # away from the login form they're actively filling in on this
+            # same shared page - confirmed live, it reproduced exactly as
+            # "the page keeps reloading itself" every 0.5s.
+            if await self.ncal.is_signed_in_probe():
+                await self.emitter.emit(AUTH_OK, {"system": "Nextcloud Calendar"})
                 self._ncal_authed = True
                 return
             await asyncio.sleep(0.5)
@@ -615,7 +887,10 @@ class AgentLoop:
         if name == "read_balances":
             return {"balances": await browser_tools.read_balances(self.page)}
         if name == "read_leave_requests":
-            return {"requests": await browser_tools.read_leave_requests(self.page, args.get("status"))}
+            status, error = _normalize_status_filter(args.get("status"))
+            if error:
+                return {"ok": False, "error": error}
+            return {"requests": await browser_tools.read_leave_requests(self.page, status)}
         if name == "read_holidays":
             return {"holidays": await browser_tools.read_holidays(self.page)}
         if name == "apply_leave":
@@ -623,14 +898,38 @@ class AgentLoop:
 
         if name == "list_events":
             await self._ensure_ncal_authenticated()
+            # Null-ish spellings mean "no preset given", not a range called
+            # "None" - the same normalisation read_leave_requests needed
+            # (BUG-026). Left unhandled here, `range: null` quietly fell back
+            # to today and the model read an empty day as an empty calendar.
+            raw = args.get("range")
+            preset = None if raw is None or str(raw).strip().lower() in _NULLISH_FILTERS else str(raw)
             try:
-                events = await self.ncal.list_events(args.get("range") or "today")
+                events = await self.ncal.list_events(
+                    range=preset,
+                    date=args.get("date"),
+                    start=args.get("start"),
+                    end=args.get("end"),
+                )
             except NcalToolError as e:
                 return {"ok": False, "error": str(e)}
             return {"ok": True, "events": events}
+        if name == "move_event":
+            await self._ensure_ncal_authenticated()
+            return await self._move_event_with_gate(args)
         if name == "create_event":
             await self._ensure_ncal_authenticated()
             return await self._create_event_with_gate(args)
+        if name == "delete_event":
+            await self._ensure_ncal_authenticated()
+            return await self._delete_event_with_gate(args)
+        if name == "block_calendar":
+            # No _ensure_ncal_authenticated() here: the leave precondition is
+            # read from the LMS and very often ends the call before any
+            # calendar work happens. Authenticating first would drag the user
+            # through a Nextcloud sign-in to be told their leave isn't
+            # applied. The gate authenticates itself once it needs to write.
+            return await self._block_calendar_with_gates(args)
 
         if name in ("read_pending_approvals", "approve_leave", "reject_leave"):
             # Enforcement, not decoration. schemas_for_role already keeps these
@@ -657,14 +956,124 @@ class AgentLoop:
         raise ValueError(f"Unknown tool '{name}'")
 
     async def _cancel_leave_with_gate(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        """Cancel a request, but only after the human confirms.
+        """Cancel a request, by id or by the date it falls on, after the human
+        confirms the specific request in words.
 
         Safety-critical: the confirmation lives here, not in the prompt, so it
         holds regardless of what the model remembers to do.
+
+        Resolving a date to an id happens here rather than being demanded from
+        the user (BUG-027). A person knows they booked "the 30th"; the id is an
+        internal number they have no reason to hold. Confirmed live: asked to
+        cancel leave on 30 August, the agent asked twice for a request id it
+        could have looked up itself. The lookup is also the safer place for
+        this - matching against the live list means a date that matches
+        nothing, or matches two requests, is caught here instead of becoming a
+        guess.
         """
-        request_id = args["request_id"]
+        request_id = args.get("request_id")
+        on_date = str(args.get("date") or "").strip()
+
+        if request_id is None and not on_date:
+            return {
+                "ok": False,
+                "needs": ["request_id or date"],
+                "message": (
+                    "Cannot cancel anything yet - give either a request_id, or the date "
+                    "(YYYY-MM-DD) the leave falls on and it will be looked up. Nothing has "
+                    "been cancelled."
+                ),
+            }
+
+        # Read the live list once: it resolves a date, and it supplies the
+        # detail the confirmation is built from. Same principle as the
+        # approval confirmations - describe the request from what the record
+        # says, never from what the model asserted.
+        rows = await browser_tools.read_leave_requests(self.page, None)
+        cancellable = [
+            r for r in rows if (r.get("status") or "").strip().lower() in ("pending", "approved")
+        ]
+
+        if request_id is None:
+            target_day = parse_iso(on_date)
+            if target_day is None:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"The date must be YYYY-MM-DD - got {on_date!r}. Nothing has been "
+                        "cancelled."
+                    ),
+                }
+
+            matches = []
+            for row in cancellable:
+                start, end = parse_iso(row.get("start_date") or ""), parse_iso(
+                    row.get("end_date") or ""
+                )
+                if start and end and start <= target_day <= end:
+                    matches.append(row)
+
+            if not matches:
+                listing = (
+                    "; ".join(
+                        f"#{r['id']} {r.get('type')} {format_range(r['start_date'], r['end_date'])}"
+                        for r in cancellable
+                    )
+                    or "none"
+                )
+                return {
+                    "ok": False,
+                    "error": (
+                        f"No cancellable leave covers {format_range(on_date, on_date)}. "
+                        f"Your pending or approved requests are: {listing}. Nothing has been "
+                        "cancelled - tell the user exactly this rather than asking them for "
+                        "a request id."
+                    ),
+                }
+            if len(matches) > 1:
+                listing = "; ".join(
+                    f"#{r['id']} {r.get('type')} ({r.get('status')})" for r in matches
+                )
+                return {
+                    "ok": False,
+                    "ambiguous": True,
+                    "message": (
+                        f"{len(matches)} requests cover that date: {listing}. Call ask_user to "
+                        "find out which one they mean, then call cancel_leave with that "
+                        "request_id. Nothing has been cancelled."
+                    ),
+                }
+            request_id = matches[0]["id"]
+
+        match = next((r for r in cancellable if r["id"] == request_id), None)
+        if match is None:
+            listing = (
+                "; ".join(
+                    f"#{r['id']} {r.get('type')} {format_range(r['start_date'], r['end_date'])}"
+                    for r in cancellable
+                )
+                or "none"
+            )
+            return {
+                "ok": False,
+                "error": (
+                    f"Request #{request_id} is not one of your cancellable requests. Pending "
+                    f"or approved: {listing}. Nothing has been cancelled."
+                ),
+            }
+
+        # Built from the record, not from the model's arguments. "#3" alone
+        # told the user nothing about what they were agreeing to lose.
+        detail = (
+            f"{match.get('type')} on {format_range(match['start_date'], match['end_date'])}"
+            f" ({match.get('days')} day(s), status {match.get('status')})"
+        )
+        reason = (match.get("reason") or "").strip()
+        if reason and reason != "—":
+            detail += f', reason "{reason}"'
         question = (
-            f"The agent wants to cancel leave request #{request_id}. Confirm cancellation? (yes/no)"
+            f"The agent wants to cancel leave request #{request_id} — {detail}. "
+            "Confirm cancellation? (yes/no)"
         )
         verdict, reply = await self._confirm(question)
         if verdict == "yes":
@@ -682,6 +1091,504 @@ class AgentLoop:
                 "should happen, act on it; otherwise call ask_user again for a clear yes or no."
             ),
         }
+
+    async def _move_event_with_gate(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Move an event to another day behind ONE confirmation.
+
+        Composed of a create and a delete, but the human is asked once, about
+        the thing they actually want: "move X from A to B". Driving it as two
+        separate tools asked them to approve a deletion and then a creation -
+        two irreversible-sounding questions for one intent, with the event
+        briefly appearing to be simply destroyed. Worse, if they said yes to
+        the delete and no to the create, the event was just gone.
+
+        Create first, delete second, deliberately. If the delete fails we are
+        left with a duplicate, which is visible and fixable; if the create
+        failed after a delete the event would be gone with nothing to recover
+        from. Losing the user's data is the one outcome worth ordering around.
+        """
+        missing = [f for f in ("title", "from_date", "to_date") if not str(args.get(f) or "").strip()]
+        if missing:
+            return {
+                "ok": False,
+                "needs": missing,
+                "message": (
+                    f"Cannot move anything yet - still missing: {', '.join(missing)}. Call "
+                    "list_events for the day it is on now, then call move_event with the "
+                    "exact title, the date it is on, and the date it should go to."
+                ),
+            }
+
+        title = str(args["title"]).strip()
+        from_day, to_day = parse_iso(str(args["from_date"])), parse_iso(str(args["to_date"]))
+        if from_day is None or to_day is None:
+            return {
+                "ok": False,
+                "error": (
+                    f"Dates must be YYYY-MM-DD - got from_date={args['from_date']!r}, "
+                    f"to_date={args['to_date']!r}. Nothing has been moved."
+                ),
+            }
+        # Same day is allowed when the TIME is what is changing. Refusing it
+        # outright sent the model back to delete_event + create_event, which
+        # is precisely the two-confirmation path this tool exists to remove -
+        # observed live, on a request to shift a lunch by two hours.
+        retiming = from_day == to_day
+        if retiming and not (str(args.get("start_time") or "").strip()
+                             and str(args.get("end_time") or "").strip()):
+            return {
+                "ok": False,
+                "needs": ["start_time", "end_time"],
+                "message": (
+                    f"'{title}' is already on {from_day.isoformat()}. If the user wants it at a "
+                    "different time that day, call move_event again with start_time and "
+                    "end_time; otherwise there is nothing to change."
+                ),
+            }
+
+        # Find it, and take its times from the record rather than from the
+        # model - a move should preserve the time unless the user changed it.
+        try:
+            on_day = await self.ncal.list_events(date=from_day.isoformat())
+        except NcalToolError as e:
+            return {"ok": False, "error": str(e)}
+
+        match = next((e for e in on_day if title.lower() in (e.get("title") or "").lower()), None)
+        if match is None:
+            present = ", ".join(e.get("title", "?") for e in on_day) or "nothing"
+            return {
+                "ok": False,
+                "error": (
+                    f"No event matching '{title}' on {format_range(from_day.isoformat(), from_day.isoformat())}. "
+                    f"That day has: {present}. Nothing has been moved."
+                ),
+            }
+
+        start_time = str(args.get("start_time") or "").strip()
+        end_time = str(args.get("end_time") or "").strip()
+        if not (start_time and end_time):
+            parsed = _times_from_display(match.get("time") or "")
+            if parsed is None:
+                return {
+                    "ok": False,
+                    "needs": ["start_time", "end_time"],
+                    "message": (
+                        f"Could not read the existing time for '{title}' (shown as "
+                        f"{match.get('time')!r}), so it cannot be carried over. Call move_event "
+                        "again with start_time and end_time, or ask the user for them."
+                    ),
+                }
+            start_time, end_time = parsed
+
+        exact_title = match.get("title") or title
+        if retiming:
+            question = (
+                f'Change "{exact_title}" on {format_range(to_day.isoformat(), to_day.isoformat())} '
+                f"to {start_time}-{end_time}? (yes/no)"
+            )
+        else:
+            question = (
+                f'Move "{exact_title}" from {format_range(from_day.isoformat(), from_day.isoformat())} '
+                f"to {format_range(to_day.isoformat(), to_day.isoformat())}, "
+                f"{start_time}-{end_time}? (yes/no)"
+            )
+        verdict, reply = await self._confirm_intent(
+            ("move_event", exact_title, from_day.isoformat(), to_day.isoformat(), start_time, end_time),
+            question,
+        )
+        if verdict == "no":
+            return {"ok": False, "message": "Move aborted: user did not confirm."}
+        if verdict != "yes":
+            return {
+                "ok": False,
+                "confirmed": False,
+                "message": (
+                    f'The user did not give a plain yes/no - they replied: "{reply}". '
+                    "Nothing has been moved. If their reply changes the dates, call move_event "
+                    "again with them; otherwise call ask_user for a clear yes or no."
+                ),
+            }
+
+        sig = _event_signature(exact_title, to_day.isoformat(), start_time, end_time)
+        diagnostics = self.screenshots_dir.parent / "diagnostics"
+
+        if retiming:
+            # Opposite order to a real move, and deliberately: both copies
+            # would share a title AND a date, so delete_event could not tell
+            # the old one from the new and might remove the replacement.
+            # Deleting first is also far less costly than it once sounded -
+            # the event goes to the trash bin, not to nothing.
+            try:
+                removed = await self.ncal.delete_event(
+                    title=exact_title, date=from_day.isoformat(), artifact_dir=diagnostics
+                )
+            except NcalToolError as e:
+                removed = {"ok": False, "error": str(e)}
+            if not removed.get("ok"):
+                return {
+                    "ok": False,
+                    "error": removed.get("error"),
+                    "message": (
+                        f"'{exact_title}' could not be removed from {from_day.isoformat()}, so "
+                        "its time is unchanged. Nothing was lost."
+                    ),
+                }
+            created = await self._run_create_event(
+                sig, title=exact_title, date=to_day.isoformat(),
+                start_time=start_time, end_time=end_time,
+            )
+            if not created.get("ok"):
+                old = _times_from_display(match.get("time") or "") or (None, None)
+                restored = None
+                if old[0]:
+                    restored = await self._run_create_event(
+                        _event_signature(exact_title, from_day.isoformat(), old[0], old[1]),
+                        title=exact_title, date=from_day.isoformat(),
+                        start_time=old[0], end_time=old[1],
+                    )
+                return {
+                    "ok": False,
+                    "error": created.get("error") or created.get("message"),
+                    "message": (
+                        f"'{exact_title}' was removed but could not be re-created at the new "
+                        + ("time, and the original time was restored." if restored and restored.get("ok")
+                           else "time. It is in the calendar's trash and can be restored from there.")
+                        + " Tell the user exactly this."
+                    ),
+                }
+            self._deletes_confirmed.discard((exact_title, from_day.isoformat()))
+            return {
+                "ok": True,
+                "message": (
+                    f"Changed '{exact_title}' on {to_day.isoformat()} to {start_time}-{end_time}"
+                ),
+            }
+
+        created = await self._run_create_event(
+            sig, title=exact_title, date=to_day.isoformat(),
+            start_time=start_time, end_time=end_time,
+        )
+        if not created.get("ok"):
+            return {
+                "ok": False,
+                "error": created.get("error") or created.get("message"),
+                "message": (
+                    f"The copy on {to_day.isoformat()} could not be created, so the original "
+                    f"on {from_day.isoformat()} has been left exactly where it was. Nothing "
+                    "was lost. Tell the user what failed."
+                ),
+            }
+
+        try:
+            removed = await self.ncal.delete_event(
+                title=exact_title, date=from_day.isoformat(),
+                artifact_dir=self.screenshots_dir.parent / "diagnostics",
+            )
+        except NcalToolError as e:
+            removed = {"ok": False, "error": str(e)}
+
+        if not removed.get("ok"):
+            return {
+                "ok": False,
+                "partial": True,
+                "error": removed.get("error"),
+                "message": (
+                    f"'{exact_title}' was created on {to_day.isoformat()} but the original on "
+                    f"{from_day.isoformat()} could NOT be removed, so it now appears on both "
+                    "days. Tell the user plainly that there is a duplicate and which date "
+                    "still needs clearing - do not describe this as a completed move."
+                ),
+            }
+
+        self._deletes_confirmed.discard((exact_title, from_day.isoformat()))
+        return {
+            "ok": True,
+            "message": (
+                f"Moved '{exact_title}' from {from_day.isoformat()} to {to_day.isoformat()} "
+                f"({start_time}-{end_time})"
+            ),
+        }
+
+    async def _delete_event_with_gate(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Delete a calendar event, but only one that actually exists and only
+        after the human confirms it by name.
+
+        Existence is checked here rather than left to the browser layer for
+        the same reason approvals check the queue first: a confirmation for a
+        thing that is not there wastes the human's one real decision, and a
+        title the model half-remembered must never become a delete of whatever
+        happened to be nearby. The exact title is required - no fuzzy
+        matching, because the cost of matching the wrong event is unrecoverable
+        (there is no undo, which is the whole reason this tool exists).
+        """
+        missing = [f for f in ("title", "date") if not str(args.get(f) or "").strip()]
+        if missing:
+            return {
+                "ok": False,
+                "needs": missing,
+                "message": (
+                    f"Cannot delete anything yet - still missing: {', '.join(missing)}. Call "
+                    "list_events to see what is on the calendar, then call delete_event with "
+                    "the exact title and date. Nothing has been deleted."
+                ),
+            }
+
+        title, date_str = str(args["title"]).strip(), str(args["date"]).strip()
+        if parse_iso(date_str) is None:
+            return {
+                "ok": False,
+                "error": (
+                    f"The date must be YYYY-MM-DD - got {date_str!r}. Nothing has been deleted."
+                ),
+            }
+
+        # BUG-028: the browser can fail to reach the Delete control several
+        # times in a row, and each attempt used to re-ask. Observed live: the
+        # same deletion was put to the user five times in one run, which
+        # teaches them to stop reading confirmations - the opposite of what
+        # the gate is for. The signature covers everything they were shown, so
+        # a different event still gets its own question.
+        sig = (title, date_str)
+        if sig not in self._deletes_confirmed:
+            # Not "permanently ... cannot be undone": Nextcloud moves a
+            # deleted event to its trash bin (the row keeps a deleted_at
+            # stamp rather than disappearing), so that warning overstated the
+            # stakes of every delete - which is what made a third prompt for
+            # the same deletion feel like an interrogation.
+            question = (
+                f'Delete the calendar event "{title}" on {format_range(date_str, date_str)}? '
+                "It goes to your calendar's trash, so it can be restored there. (yes/no)"
+            )
+            verdict, reply = await self._confirm_intent(("delete_event", title, date_str), question)
+            if verdict == "no":
+                return {"ok": False, "message": "Deletion aborted: user did not confirm."}
+            if verdict != "yes":
+                return {
+                    "ok": False,
+                    "confirmed": False,
+                    "message": (
+                        f'The user did not give a plain yes/no - they replied: "{reply}". '
+                        "Nothing has been deleted. If their reply names a different event, call "
+                        "delete_event again with that one; otherwise call ask_user for a clear "
+                        "yes or no."
+                    ),
+                }
+            self._deletes_confirmed.add(sig)
+
+        try:
+            result = await self.ncal.delete_event(
+                title=title, date=date_str, artifact_dir=self.screenshots_dir.parent / "diagnostics"
+            )
+        except NcalToolError as e:
+            return {"ok": False, "error": str(e)}
+
+        # A deleted event may legitimately be created again in the same run,
+        # so it must not stay in the ledger as "already created".
+        if result.get("ok"):
+            self._events_created = {
+                sig for sig in self._events_created if not (sig[0] == title and sig[1] == date_str)
+            }
+        return result
+
+    async def _block_calendar_with_gates(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Block a date range on the calendar, gated on leave already existing.
+
+        Three gates: completeness -> leave precondition -> confirmation.
+
+        The middle one is the point of this tool. A user who says "block my
+        calendar, I'm on leave those days" is stating a *premise*, not asking
+        for a leave application - but a model reads it as an instruction and
+        starts assembling apply_leave (BUG-019, seen live). Leaving that to
+        the prompt would repeat the mistake this codebase keeps relearning:
+        this tool cannot apply for leave, at all, by construction. It checks,
+        reports, and hands the decision back to the human.
+
+        No title argument, deliberately. The blocking event's title is chosen
+        here, so there is nothing for the model to invent and the grounding
+        check that guards create_event has nothing to guard.
+        """
+        missing = [f for f in ("start", "end") if not str(args.get(f) or "").strip()]
+        if missing:
+            return {
+                "ok": False,
+                "needs": missing,
+                "message": (
+                    f"Cannot block anything yet - still missing: {', '.join(missing)}. Call "
+                    "ask_user for the missing date(s), then call block_calendar again. "
+                    "Nothing has been blocked."
+                ),
+            }
+
+        start, end = parse_iso(str(args["start"])), parse_iso(str(args["end"]))
+        if start is None or end is None:
+            return {
+                "ok": False,
+                "error": (
+                    f"Dates must be YYYY-MM-DD - got start={args['start']!r}, "
+                    f"end={args['end']!r}. Nothing has been blocked."
+                ),
+            }
+        if end < start:
+            return {
+                "ok": False,
+                "error": (
+                    f"The end date {end.isoformat()} is before the start date "
+                    f"{start.isoformat()}. Nothing has been blocked."
+                ),
+            }
+
+        days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+
+        # --- gate 2: is this range actually covered by leave? ---------------
+        # Every calendar day counts, weekends included: the user asked to
+        # block the range, and a single spanning event covers it regardless.
+        # Coverage is accumulated across all live requests rather than
+        # looked for in a single one, so a range split over two adjacent
+        # requests is correctly seen as covered.
+        requests = await browser_tools.read_leave_requests(self.page, None)
+        covered: set = set()
+        for req in requests:
+            if (req.get("status") or "").strip().lower() not in ("pending", "approved"):
+                continue
+            req_start, req_end = parse_iso(req.get("start_date") or ""), parse_iso(
+                req.get("end_date") or ""
+            )
+            if req_start is None or req_end is None:
+                continue
+            for i in range((req_end - req_start).days + 1):
+                covered.add(req_start + timedelta(days=i))
+
+        uncovered = [d for d in days if d not in covered]
+        if uncovered:
+            # Code-generated, not paraphrased (BUG-014): the model is told
+            # exactly which dates are unprotected and explicitly forbidden
+            # from fixing it on its own initiative.
+            gap = format_range(uncovered[0].isoformat(), uncovered[-1].isoformat())
+            return {
+                "ok": False,
+                "needs_leave": True,
+                "uncovered_dates": [d.isoformat() for d in uncovered],
+                "message": (
+                    f"Nothing has been blocked. You have no pending or approved leave "
+                    f"covering {gap}. Do NOT call apply_leave on your own initiative - the "
+                    "user asked you to block their calendar, not to book leave. Tell them "
+                    "their leave for these dates has not been applied for yet, that you will "
+                    "block the calendar once it has been, and use ask_user to ask whether "
+                    "they want you to apply for it now. Only if they say yes, call apply_leave "
+                    "(you will need the leave type and their own words for the reason), and "
+                    "then call block_calendar again afterwards."
+                ),
+            }
+
+        # --- gate 3: confirmation -------------------------------------------
+        span = format_range(start.isoformat(), end.isoformat())
+        question = (
+            f"You're about to block your calendar for {span} — one event titled "
+            f'"{BLOCK_EVENT_TITLE}" spanning all {len(days)} day(s). Confirm? (yes/no)'
+        )
+        sig = _event_signature(
+            BLOCK_EVENT_TITLE,
+            start.isoformat(),
+            BLOCK_START_TIME,
+            BLOCK_END_TIME,
+            None,
+            end.isoformat(),
+        )
+        if sig in self._events_created:
+            return {
+                "ok": False,
+                "already_created": True,
+                "message": (
+                    f"Your calendar was already blocked for {span} earlier in this task. "
+                    "Nothing further was done. Tell the user and finish."
+                ),
+            }
+
+        if sig not in self._event_preconfirmed:
+            verdict, reply = await self._confirm(question)
+            if verdict == "no":
+                return {"ok": False, "message": "Calendar blocking aborted: user did not confirm."}
+            if verdict != "yes":
+                return {
+                    "ok": False,
+                    "confirmed": False,
+                    "message": (
+                        f'The user did not give a plain yes/no - they replied: "{reply}". '
+                        "Nothing has been blocked yet. If their reply changes the dates, call "
+                        "block_calendar again with the corrected range; otherwise call ask_user "
+                        "for a clear yes or no."
+                    ),
+                }
+
+        await self._ensure_ncal_authenticated()
+        return await self._run_create_event(
+            sig,
+            title=BLOCK_EVENT_TITLE,
+            date=start.isoformat(),
+            start_time=BLOCK_START_TIME,
+            end_time=BLOCK_END_TIME,
+            end_date=end.isoformat(),
+        )
+
+    async def _run_create_event(
+        self,
+        sig: tuple,
+        *,
+        title: str,
+        date: str,
+        start_time: str,
+        end_time: str,
+        description: Optional[str] = None,
+        end_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Execute a create_event whose confirmation is already settled, and
+        keep the ledger honest about what the browser actually did.
+
+        The three outcomes are deliberately not collapsed: whether a retry is
+        safe depends entirely on which side of the Save click the failure
+        landed on, and only ncal.browser knows that.
+        """
+        try:
+            result = await self.ncal.create_event(
+                title=title,
+                date=date,
+                start_time=start_time,
+                end_time=end_time,
+                description=description,
+                end_date=end_date,
+            )
+        except NcalEventMayExistError as e:
+            # The write may already have landed. Do NOT pre-confirm a retry -
+            # that is exactly how a duplicate gets made without the human
+            # seeing a second confirmation.
+            self._event_preconfirmed.discard(sig)
+            return {
+                "ok": False,
+                "may_have_been_created": True,
+                "error": str(e),
+                "message": (
+                    "This may or may not have been created. Do NOT call create_event again. "
+                    "Call list_events for that date to check what is actually on the calendar, "
+                    "then tell the user what you found."
+                ),
+            }
+        except NcalToolError as e:
+            # Failed before anything was written, so a retry is free - and the
+            # human's confirmation still stands for this exact event.
+            self._event_preconfirmed.add(sig)
+            return {
+                "ok": False,
+                "error": str(e),
+                "message": (
+                    "Nothing was created - this failed before anything was written. You may "
+                    "call create_event again with the SAME details to retry; the user's "
+                    "confirmation still stands, so they will not be asked again."
+                ),
+            }
+        if result.get("ok"):
+            self._events_created.add(sig)
+            self._event_preconfirmed.discard(sig)
+        return result
 
     async def _create_event_with_gate(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """Create a calendar event through three gates: completeness,
@@ -736,6 +1643,38 @@ class AgentLoop:
             }
 
         date_str, start_time, end_time = args["date"], args["start_time"], args["end_time"]
+        sig = _event_signature(title, date_str, start_time, end_time, description)
+
+        # Already created this exact event in this run - refuse rather than
+        # silently make a second one. Each Save issues a fresh event UUID, so
+        # a duplicate here is invisible to the model and permanent for the
+        # user (BUG-018).
+        if sig in self._events_created:
+            return {
+                "ok": False,
+                "already_created": True,
+                "message": (
+                    f'The event "{title}" on {date_str} {start_time}-{end_time} was already '
+                    "created earlier in this task. Nothing further was done - do not create it "
+                    "again. Tell the user it is already on their calendar and finish."
+                ),
+            }
+
+        # BUG-018: the human already approved this exact event and the attempt
+        # failed before anything was written. Asking them to approve the
+        # identical thing a second time is noise, not safety - the signature
+        # covers every field they were shown, so any change to what they
+        # approved falls through to a fresh confirmation below.
+        if sig in self._event_preconfirmed:
+            return await self._run_create_event(
+                sig,
+                title=title,
+                date=date_str,
+                start_time=start_time,
+                end_time=end_time,
+                description=description,
+            )
+
         desc_text = f' — "{description}"' if description else ""
         question = (
             f'You\'re about to create the calendar event "{title}" on {date_str} from '
@@ -743,16 +1682,14 @@ class AgentLoop:
         )
         verdict, reply = await self._confirm(question)
         if verdict == "yes":
-            try:
-                return await self.ncal.create_event(
-                    title=title,
-                    date=date_str,
-                    start_time=start_time,
-                    end_time=end_time,
-                    description=description,
-                )
-            except NcalToolError as e:
-                return {"ok": False, "error": str(e)}
+            return await self._run_create_event(
+                sig,
+                title=title,
+                date=date_str,
+                start_time=start_time,
+                end_time=end_time,
+                description=description,
+            )
         if verdict == "no":
             return {"ok": False, "message": "Event creation aborted: user did not confirm."}
         # BUG-006: not a plain yes/no - surface the actual reply instead of

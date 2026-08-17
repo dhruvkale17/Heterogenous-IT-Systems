@@ -96,7 +96,12 @@ class AgentBrowser:
                 storage = await self.context.storage_state()
                 self.storage_state_path.parent.mkdir(parents=True, exist_ok=True)
                 self.storage_state_path.write_text(_json_dump(storage))
-                await emitter.emit(AUTH_OK, {"user": me})
+                # `system` on every auth event, so the console can name the
+                # application that was signed into instead of inferring it
+                # from the payload's shape. The calendar's AUTH_OK carries no
+                # user record at all, and the console rendered its missing
+                # fields as "signed in as undefined (undefined)".
+                await emitter.emit(AUTH_OK, {"system": "Leave Management", "user": me})
                 return me
             await asyncio.sleep(poll_interval)
 
@@ -256,7 +261,7 @@ async def goto_page(page: Page, target: str) -> Dict[str, Any]:
 
 
 async def read_balances(page: Page) -> List[Dict[str, Any]]:
-    await _ensure_on(page, "dashboard")
+    await _ensure_on(page, "dashboard", fresh=True)
     rows = []
     cards = page.locator("[data-testid^='balance-row-']")
     count = await cards.count()
@@ -280,7 +285,7 @@ async def read_balances(page: Page) -> List[Dict[str, Any]]:
 
 
 async def read_leave_requests(page: Page, status: Optional[str] = None) -> List[Dict[str, Any]]:
-    await _ensure_on(page, "my_leaves")
+    await _ensure_on(page, "my_leaves", fresh=True)
     rows = []
     trs = page.locator("[data-testid^='leave-row-']")
     count = await trs.count()
@@ -397,7 +402,7 @@ async def apply_leave(
 
 
 async def cancel_leave(page: Page, request_id: int) -> Dict[str, Any]:
-    await _ensure_on(page, "my_leaves")
+    await _ensure_on(page, "my_leaves", fresh=True)
     cancel_btn = page.get_by_test_id(leave_cancel(request_id))
     if await cancel_btn.count() == 0:
         raise ToolError(f"No cancel button for request #{request_id} (already resolved, or wrong id).")
@@ -428,7 +433,7 @@ async def read_pending_approvals(page: Page) -> List[Dict[str, Any]]:
     Only managers can reach this page at all; the nav link is not rendered for
     anyone else and the API refuses the call.
     """
-    await _ensure_on(page, "approvals")
+    await _ensure_on(page, "approvals", fresh=True)
     rows = []
     trs = page.locator("[data-testid^='approval-row-']")
     count = await trs.count()
@@ -466,7 +471,12 @@ async def decide_leave(
     be for a human manager - this stays on the UI rather than shortcutting to
     the API, which is the whole point of the browser agent.
     """
-    await _ensure_on(page, "approvals")
+    await _ensure_on(page, "approvals")  # not fresh: a decision acts on the queue the
+    # manager was actually shown, which is what the confirmation was built
+    # from. Reloading under them would also defeat BUG-016's guarantee that
+    # an API rejection reaches the manager as a banner rather than a silent
+    # no-op - the row vanishing before the click is not the same as being
+    # told why it failed.
 
     testid = approval_approve(request_id) if approve else approval_reject(request_id)
     button = page.get_by_test_id(testid)
@@ -516,10 +526,64 @@ def _extract_request_id(message: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-async def _ensure_on(page: Page, page_key: str) -> None:
+# What each page's rows look like once rendered. Used to tell "this list is
+# genuinely empty" apart from "this list has not painted yet".
+PAGE_ROW_MARKERS = {
+    "my_leaves": "[data-testid^='leave-row-']",
+    "approvals": "[data-testid^='approval-row-']",
+    "dashboard": "[data-testid^='balance-row-']",
+}
+
+
+async def _settle_rows(page: Page, selector: str, timeout_ms: int = 8_000) -> int:
+    """Wait until a list stops growing, then report how many rows it has.
+
+    `networkidle` only says the network went quiet; React still has to render
+    what arrived, and that lands after the fact - measurably so once a list
+    runs to a few hundred rows. Reading during that gap returns a short list,
+    which is indistinguishable from a genuinely short one.
+
+    Polling until the count repeats covers both cases without a fixed sleep:
+    an empty list reads 0 twice and returns at once, a long one settles as
+    soon as rendering catches up.
+    """
+    locator = page.locator(selector)
+    previous = -1
+    deadline = time.monotonic() + timeout_ms / 1000
+    while time.monotonic() < deadline:
+        count = await locator.count()
+        if count == previous:
+            return count
+        previous = count
+        await page.wait_for_timeout(150)
+    return await locator.count()
+
+
+async def _ensure_on(page: Page, page_key: str, fresh: bool = False) -> None:
+    """Land on `page_key`, optionally forcing its data to be re-fetched.
+
+    `fresh=True` matters whenever the caller needs to see a row written since
+    this page last rendered. Navigating is a no-op when the SPA is already on
+    the path, so the rendered list - and its cached query - can be older than
+    the database. Confirmed live twice: a request created moments earlier was
+    missing from the list, so cancelling it failed with "No cancel button for
+    request #270 (already resolved, or wrong id)" - which reads like a product
+    bug about that request's state rather than the stale page it actually was;
+    and a fixture reading the same list booked leave straight over an existing
+    request it had failed to see (#301).
+
+    This is the staleness ncal/browser.py hits with Nextcloud's Vue router,
+    here in the LMS SPA, and it needs the same hard reload - plus a wait for
+    the rows to paint, because reloading on its own just moves the race.
+    """
     path = PAGE_PATHS[page_key]
     if path not in page.url:
         await goto_page(page, page_key)
+    elif fresh:
+        await page.reload(wait_until="networkidle")
+
+    if fresh and page_key in PAGE_ROW_MARKERS:
+        await _settle_rows(page, PAGE_ROW_MARKERS[page_key])
 
 
 def _origin(page: Page) -> str:

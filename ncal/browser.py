@@ -39,6 +39,8 @@ session (app version 6.5.3):
 
 from __future__ import annotations
 
+import re
+import time
 from datetime import date as date_cls
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -51,6 +53,31 @@ class ToolError(Exception):
     """A tool-usage problem (missing element, navigation timeout) - distinct
     from a business-rule rejection, which comes back as {"ok": False} JSON
     so the caller can reason about it."""
+
+
+class EventMayExistError(ToolError):
+    """create_event failed at a point where the write may already have landed.
+
+    The distinction matters to the caller, not to this module: every other
+    failure in create_event is raised strictly *before* the Save click, so
+    nothing was written and a retry is free. This one is raised after Save,
+    where the CalDAV PUT has very likely succeeded and only the UI failed to
+    settle - and since each Save issues a fresh event UUID, retrying would
+    create a duplicate rather than converge. A caller that suppresses
+    re-confirmation on retry (agent/loop.py's confirmation ledger) must treat
+    this case as "verify, do not retry"."""
+
+
+# `list_events(range=...)` shadows the builtin inside that method, and the
+# parameter has to keep its name for the tool schema's sake.
+range_builtin = range
+
+
+def _parse_day(value: str, field: str) -> date_cls:
+    try:
+        return datetime.strptime(str(value).strip(), "%Y-%m-%d").date()
+    except ValueError:
+        raise ToolError(f"{field} must be YYYY-MM-DD - got {value!r}.")
 
 
 def _format_date(d: date_cls) -> str:
@@ -133,6 +160,73 @@ class NextcloudBrowser:
             return False
         return "/login" not in self.page.url
 
+    async def is_signed_in_probe(self) -> bool:
+        """Same question as is_signed_in(), without navigating self.page.
+
+        For polling while a human may be actively using self.page (e.g.
+        mid-type on the login form): is_signed_in() calls self.page.goto(),
+        which would yank the page away from under them on every poll tick.
+        This uses an out-of-band request that shares the browser context's
+        cookies instead, mirroring AgentBrowser._fetch_me on the LMS side.
+
+        Asks Nextcloud's own identity endpoint and trusts the status code.
+        The obvious-looking alternative - request /apps/calendar and look for
+        "/login" in the response URL, the way is_signed_in() reads page.url -
+        is wrong twice over, and was: `APIResponse.url` reports the URL that
+        was *requested*, not the redirect target, and Nextcloud answers a
+        non-browser request with a bare 401 rather than redirecting at all.
+        So the check found no "/login" either way and reported "signed in"
+        unconditionally. Confirmed live: every calendar tool then ran against
+        Nextcloud's login page and failed looking for a button that was never
+        going to be there, with no sign-in prompt ever shown to the human.
+
+        Errs toward False. A false negative costs one unnecessary sign-in
+        prompt; a false positive is the silent failure described above.
+        """
+        try:
+            resp = await self.page.request.get(
+                f"{self.base_url}/ocs/v2.php/cloud/user?format=json",
+                headers={"OCS-APIRequest": "true"},
+            )
+        except Exception:
+            return False
+        return resp.status == 200
+
+    async def _settle_grid(self, timeout_ms: int = 10_000) -> None:
+        """Wait until the calendar grid has actually rendered.
+
+        Load-bearing for anything that treats "no events" as meaningful. The
+        grid paints after `networkidle` fires, so reading in that gap returns
+        an empty list - and an empty list is indistinguishable from a day that
+        genuinely has nothing on it.
+
+        That ambiguity produced the worst failure in this file: delete_event
+        verified its own work by re-reading the day, saw an unpainted grid,
+        concluded the event was gone and reported `ok: True`. Two events were
+        reported deleted that are still in CalDAV today - one of them after I
+        told the user it was confirmed removed. Establishing that the grid
+        exists BEFORE counting is what makes zero trustworthy.
+        """
+        harness = self.page.locator(".fc-view-harness, .fc-view, .fc").first
+        try:
+            await harness.wait_for(state="visible", timeout=timeout_ms)
+        except Exception:
+            raise ToolError(
+                "The calendar grid never rendered, so its contents cannot be trusted. "
+                "No conclusion has been drawn about what is or is not on this day."
+            )
+        # Then let the event count stop moving: events stream in after the
+        # grid frame itself appears.
+        events = self.page.locator("a.fc-event")
+        previous = -1
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            count = await events.count()
+            if count == previous:
+                return
+            previous = count
+            await self.page.wait_for_timeout(200)
+
     async def _read_visible_events(self) -> List[Dict[str, Any]]:
         """Read event entries out of whatever calendar grid view is
         currently loaded.
@@ -145,37 +239,43 @@ class NextcloudBrowser:
         regardless of density, with `.fc-event-time` / `.fc-event-title`
         holding the two pieces directly - more reliable than parsing
         rendered text into lines."""
-        events_locator = self.page.locator("a.fc-event")
+        # Read the whole grid in one evaluation rather than a round trip per
+        # field, and pick up the day each event sits in: FullCalendar stamps
+        # `data-date` on the cell/column that owns the event. Week and month
+        # views used to return title and time only, so an agent that had just
+        # listed a month still had to ask the user which date an event was on
+        # - asking for something it had this moment read (BUG-034).
         try:
-            count = await events_locator.count()
+            scraped = await self.page.evaluate(
+                """() => Array.from(document.querySelectorAll('a.fc-event')).map(el => {
+                    const owner = el.closest('[data-date]');
+                    const col = el.closest('.fc-daygrid-day, .fc-timegrid-col');
+                    return {
+                      title: (el.querySelector('.fc-event-title') || {}).innerText || '',
+                      time: (el.querySelector('.fc-event-time') || {}).innerText || '',
+                      date: (owner && owner.getAttribute('data-date'))
+                            || (col && col.getAttribute('data-date')) || '',
+                    };
+                })"""
+            )
         except Exception as exc:
             raise ToolError(f"Could not read the calendar grid: {exc}")
 
         events: List[Dict[str, Any]] = []
-        for i in range(count):
-            entry = events_locator.nth(i)
-            try:
-                time_range = (await entry.locator(".fc-event-time").inner_text()).strip()
-                title = (await entry.locator(".fc-event-title").inner_text()).strip()
-            except Exception:
-                continue
+        for entry in scraped:
+            title = (entry.get("title") or "").strip()
+            time_range = (entry.get("time") or "").strip()
+            day = (entry.get("date") or "").strip()
             if not title:
+                continue
+            if day:
+                events.append({"title": title, "time": time_range, "date": day})
                 continue
             events.append({"title": title, "time": time_range})
         return events
 
-    async def list_events(self, range: str = "today") -> List[Dict[str, Any]]:
-        """Read the calendar view for `range` ("today" | "tomorrow" | "this_week")."""
-        today = date_cls.today()
-        if range == "today":
-            view, target = "timeGridDay", today
-        elif range == "tomorrow":
-            view, target = "timeGridDay", today + timedelta(days=1)
-        elif range == "this_week":
-            view, target = "timeGridWeek", today
-        else:
-            raise ToolError(f"Unknown range '{range}' (expected today/tomorrow/this_week)")
-
+    async def _open_view(self, view: str, target: date_cls) -> None:
+        """Load one calendar view and wait until it is genuinely readable."""
         try:
             await self.page.goto(
                 f"{self.base_url}/apps/calendar/{view}/{target.isoformat()}",
@@ -195,8 +295,109 @@ class NextcloudBrowser:
             await self.page.reload(wait_until="networkidle")
         except Exception as exc:
             raise ToolError(f"Could not open the calendar view: {exc}")
+        await self._settle_grid()
 
-        return await self._read_visible_events()
+    async def read_day(self, day: date_cls) -> List[Dict[str, Any]]:
+        """Every event on one specific day, however far away it is.
+
+        A day view addresses any date directly - five months out costs exactly
+        the same as tomorrow - which is what makes the whole tool work at
+        arbitrary distance rather than only inside the current week.
+        """
+        await self._open_view("timeGridDay", day)
+        events = await self._read_visible_events()
+        for event in events:
+            event["date"] = day.isoformat()
+        return events
+
+    async def list_events(
+        self,
+        range: Optional[str] = None,
+        date: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        max_days: int = 62,
+    ) -> List[Dict[str, Any]]:
+        """Read the calendar, addressed by preset range, a single date, or a span.
+
+        The presets used to be the *only* way in, which capped the agent at
+        the current week: an event a fortnight out could be created and
+        deleted by date but never seen, so the model burned its whole step
+        budget calling today/tomorrow/this_week in rotation and finally told
+        the user the tool could not reach the date - confirmed live.
+
+        `date` and `start`/`end` remove that ceiling. Every returned event
+        carries the day it belongs to, so a caller can act on the right one
+        without inferring it from which view happened to be loaded.
+        """
+        today = date_cls.today()
+
+        if date:
+            day = _parse_day(date, "date")
+            return await self.read_day(day)
+
+        if start or end:
+            first = _parse_day(start, "start") if start else today
+            last = _parse_day(end, "end") if end else first
+            if last < first:
+                raise ToolError(f"end {last.isoformat()} is before start {first.isoformat()}.")
+            span = (last - first).days + 1
+            if span > max_days:
+                raise ToolError(
+                    f"That span is {span} days; this reads at most {max_days} at a time. "
+                    "Ask for a narrower range, or a single date."
+                )
+            collected: List[Dict[str, Any]] = []
+            for offset in range_builtin(span):
+                collected.extend(await self.read_day(first + timedelta(days=offset)))
+            return collected
+
+        preset = (range or "today").strip().lower()
+        if preset == "today":
+            return await self.read_day(today)
+        if preset == "tomorrow":
+            return await self.read_day(today + timedelta(days=1))
+        if preset in ("this_week", "week"):
+            await self._open_view("timeGridWeek", today)
+            return await self._read_visible_events()
+        if preset == "next_week":
+            await self._open_view("timeGridWeek", today + timedelta(days=7))
+            return await self._read_visible_events()
+        if preset in ("this_month", "month"):
+            await self._open_view("dayGridMonth", today.replace(day=1))
+            return await self._read_visible_events()
+        raise ToolError(
+            f"Unknown range '{range}'. Use today/tomorrow/this_week/next_week/this_month, "
+            "or pass date=YYYY-MM-DD for one day, or start=/end= for a span."
+        )
+
+    async def _verify_text_field(self, field, expected: str, label: str) -> None:
+        """Read a field back and correct it once if it does not hold `expected`.
+
+        The editor is a Vue app, and text meant for one field occasionally
+        lands in another: confirmed live, an event was saved with the title
+        "team lunchAug 20, 2026" - the datepicker's own display string
+        appended to the title the human had already confirmed. The tool still
+        reported success, because nothing checked what the form actually held
+        before saving it.
+
+        `_set_time` has verified its own result since it was written, for the
+        same reason. This extends that habit to the fields it did not cover.
+        Everything here happens before Save, so a correction costs nothing and
+        a failure writes nothing at all.
+        """
+        for _ in range(2):
+            if (await field.input_value()).strip() == expected.strip():
+                return
+            await field.fill(expected)
+            await self.page.wait_for_timeout(200)
+
+        actual = (await field.input_value()).strip()
+        if actual != expected.strip():
+            raise ToolError(
+                f"The {label} field holds {actual!r} but should hold {expected!r}. "
+                "Nothing has been saved."
+            )
 
     async def _set_time(self, time_input, hour: int, minute: int) -> None:
         """Fill one of the masked time pickers via its hour/minute overlay
@@ -254,17 +455,45 @@ class NextcloudBrowser:
         start_time: str,
         end_time: str,
         description: Optional[str] = None,
+        end_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a real event via the Calendar app's "Simple event editor".
+
+        `end_date` (YYYY-MM-DD) makes the event span multiple days; omitted,
+        it defaults to `date` and the event is single-day as before. The
+        editor always had two date fields - this only stops us writing the
+        same value into both.
 
         Returns {"ok": True, "message": ...} or {"ok": False, "error": ...}.
         """
         try:
             event_date = datetime.strptime(date, "%Y-%m-%d").date()
+            event_end_date = (
+                datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else event_date
+            )
             start_h, start_m = (int(p) for p in start_time.split(":"))
             end_h, end_m = (int(p) for p in end_time.split(":"))
         except ValueError as exc:
             raise ToolError(f"Bad date/time: {exc}")
+
+        if event_end_date < event_date:
+            raise ToolError(
+                f"End date {event_end_date.isoformat()} is before start date "
+                f"{event_date.isoformat()}."
+            )
+
+        # A same-day event that ends before it starts is never what anyone
+        # meant. Nextcloud does not reject it - it silently rolls the end into
+        # the following day, and a request for "12:00 to 2pm" written as
+        # 12:00-02:00 became a fourteen-hour overnight booking (confirmed
+        # live, id=24). The agent then told the user it had kept the same
+        # 12:00-14:00 time, so the mistake was invisible from the chat.
+        if event_end_date == event_date and (end_h, end_m) <= (start_h, start_m):
+            raise ToolError(
+                f"end_time {end_time} is not after start_time {start_time} on the same day. "
+                f"If you meant the afternoon, use 24-hour time (e.g. {end_h + 12:02d}:{end_m:02d}). "
+                "Nothing has been created."
+            )
 
         try:
             # networkidle, not domcontentloaded (same fix as list_events):
@@ -274,7 +503,17 @@ class NextcloudBrowser:
             # "Create new event" on a fresh AgentBrowser session, then
             # succeeded immediately once assets were warm on the retry.
             await self.page.goto(f"{self.base_url}/apps/calendar/timeGridDay/{event_date.isoformat()}", wait_until="networkidle")
-            await self.page.get_by_role("button", name="Create new event").click(timeout=15_000)
+            # Retried once, because networkidle still isn't a guarantee the
+            # Vue app has mounted: confirmed live, this exact click timed out
+            # on a cold navigation and then succeeded immediately on the very
+            # next attempt once assets were warm. Strictly pre-Save, so a
+            # retry here cannot duplicate anything - contrast the Save poll
+            # below, which deliberately does not retry for that reason.
+            try:
+                await self.page.get_by_role("button", name="Create new event").click(timeout=15_000)
+            except Exception:
+                await self.page.reload(wait_until="networkidle")
+                await self.page.get_by_role("button", name="Create new event").click(timeout=15_000)
 
             # Scoped to the popover itself: `input[placeholder="Select
             # date"]` also matches the sidebar's own mini-calendar
@@ -289,9 +528,8 @@ class NextcloudBrowser:
 
             date_inputs = popover.locator('input[placeholder="Select date"]')
             time_inputs = popover.locator('input[placeholder="Select time"]')
-            formatted_date = _format_date(event_date)
-            await date_inputs.nth(0).fill(formatted_date)
-            await date_inputs.nth(1).fill(formatted_date)
+            await date_inputs.nth(0).fill(_format_date(event_date))
+            await date_inputs.nth(1).fill(_format_date(event_end_date))
 
             await self._set_time(time_inputs.nth(0), start_h, start_m)
             # The time picker doesn't auto-close when another field is
@@ -319,6 +557,12 @@ class NextcloudBrowser:
                 # out in practice.
                 await self.page.wait_for_timeout(1500)
 
+            # Last thing before the write: confirm the form still holds what
+            # the human approved. The title is checked because that is the
+            # field observed to get corrupted, and because it is the part of
+            # the confirmation the user actually reads.
+            await self._verify_text_field(title_input, title, "title")
+
             save_button = popover.get_by_role("button", name="Save")
             await save_button.click()
             # Not `popover.wait_for(state="detached")`: that hung
@@ -334,13 +578,188 @@ class NextcloudBrowser:
                     break
                 await self.page.wait_for_timeout(500)
             else:
-                raise ToolError("Event editor did not close after Save")
+                raise EventMayExistError(
+                    "Event editor did not close after Save - the event may or may not "
+                    "have been created. Check the calendar before trying again; do not "
+                    "simply retry, as that would create a duplicate."
+                )
         except ToolError:
             raise
         except Exception as exc:
             raise ToolError(f"Could not create the event: {exc}")
 
+        span = date if event_end_date == event_date else f"{date} to {end_date}"
         return {
             "ok": True,
-            "message": f"Created '{title}' on {date} {start_time}-{end_time}",
+            "message": f"Created '{title}' on {span} {start_time}-{end_time}",
         }
+
+    async def _open_menu_containing_delete(self) -> "Any":
+        """Open the event popover's ⋯ menu and return the menu holding Delete.
+
+        The step the first version of delete_event missed entirely: it assumed
+        the popover "carries the destructive action directly" and looked for a
+        Delete button that does not exist in the DOM until a menu is opened.
+        No amount of searching finds an element that has not been rendered.
+
+        Keyed on `.action-item__menutoggle` - @nextcloud/vue's own class for
+        an NcActions trigger, so it survives translation, unlike matching the
+        word "Actions".
+
+        Scoped to the popover, never page-wide: three separate buttons on this
+        page carry aria-label "Actions", and the header's is the calendar view
+        switcher. An unscoped match opens Day/Week/Month/Year/List instead of
+        the event's menu - confirmed live, it is what an early version of this
+        did.
+
+        And it tries each visible toggle rather than trusting the first: the
+        popover really does render two of them (also confirmed live), so
+        "which one is the event's" is an ordering assumption. Opening one and
+        checking whether Delete is actually in it turns that assumption into a
+        test.
+        """
+        popover = self.page.locator(".event-popover")
+        toggles = popover.locator(".action-item__menutoggle:visible")
+        count = await toggles.count()
+        if count == 0:
+            raise ToolError(
+                "The event popover has no actions (⋯) menu, so Delete was never reachable. "
+                "Nothing has been deleted."
+            )
+
+        for index in range(count):
+            await toggles.nth(index).click(timeout=10_000)
+            await self.page.wait_for_timeout(700)
+            menu = self.page.locator(".action-item__popper:visible, [role='menu']:visible")
+            if await menu.count() and await self._delete_control(menu.first) is not None:
+                return menu.first
+            # Wrong menu - close it before trying the next toggle, or the
+            # open popper will swallow the click.
+            await self.page.keyboard.press("Escape")
+            await self.page.wait_for_timeout(400)
+
+        raise ToolError(
+            "Opened the event's actions menu but none of them offered Delete. "
+            "Nothing has been deleted."
+        )
+
+    async def _delete_control(self, menu) -> "Any":
+        """The Delete control inside an opened menu, or None.
+
+        Two tiers, both scoped to the menu. The anchored regex keeps tier one
+        off "Duplicate" and "Export", which sit directly beside Delete; tier
+        two covers a relabelled or re-translated control without ever ranging
+        over the rest of the page, because a loose match on an unrecoverable
+        action could land on one of those neighbours.
+        """
+        for role in ("menuitem", "button"):
+            control = menu.get_by_role(role, name=re.compile(r"^\s*delete\b", re.I))
+            if await control.count():
+                return control.first
+
+        candidates = menu.locator("button, [role='menuitem'], a")
+        for i in range(await candidates.count()):
+            item = candidates.nth(i)
+            try:
+                label = ((await item.inner_text()) or "").strip()
+                aria = (await item.get_attribute("aria-label")) or ""
+            except Exception:
+                continue
+            if re.match(r"^\s*(delete|remove)\b", f"{label} {aria}".strip(), re.I):
+                return item
+        return None
+
+    async def _capture_failure(self, artifact_dir: Optional[Path], label: str) -> None:
+        """Save the DOM and a screenshot when a selector gives out.
+
+        Not used to make decisions - only so a human can see exactly what the
+        page looked like at the moment it failed. Every selector bug in this
+        file so far has been diagnosed by guessing from a grep.
+        """
+        if artifact_dir is None:
+            return
+        try:
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%H%M%S")
+            (artifact_dir / f"{label}-{stamp}.html").write_text(await self.page.content())
+            await self.page.screenshot(path=str(artifact_dir / f"{label}-{stamp}.png"))
+        except Exception:
+            pass  # diagnostics must never mask the real failure
+
+    async def delete_event(
+        self, title: str, date: str, artifact_dir: Optional[Path] = None
+    ) -> Dict[str, Any]:
+        """Delete the event titled `title` on `date`, through the real UI.
+
+        Reads the day back afterwards and only reports success once the event
+        is actually gone. A delete that silently did nothing is worse than one
+        that fails loudly - the user would be told their calendar was cleared
+        while the entry sat there.
+        """
+        try:
+            event_date = datetime.strptime(date, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ToolError(f"Bad date: {exc}")
+
+        try:
+            await self.page.goto(
+                f"{self.base_url}/apps/calendar/timeGridDay/{event_date.isoformat()}",
+                wait_until="networkidle",
+            )
+            # Same reason as list_events: the Vue router will not refetch when
+            # the target URL already matches, so the grid can be stale.
+            await self.page.reload(wait_until="networkidle")
+
+            target = self.page.locator("a.fc-event").filter(
+                has=self.page.locator(".fc-event-title", has_text=title)
+            )
+            if await target.count() == 0:
+                present = [e["title"] for e in await self._read_visible_events()]
+                return {
+                    "ok": False,
+                    "error": (
+                        f"No event titled '{title}' on {date}. "
+                        + (f"That day has: {', '.join(present)}." if present else "That day is empty.")
+                        + " Nothing has been deleted."
+                    ),
+                }
+
+            await target.first.click()
+            await self.page.wait_for_timeout(800)
+            try:
+                menu = await self._open_menu_containing_delete()
+                control = await self._delete_control(menu)
+                if control is None:  # menu changed between locating and clicking
+                    raise ToolError("The Delete control vanished before it could be clicked.")
+                await control.click(timeout=8_000)
+            except ToolError:
+                # Tier 3: keep what the page actually looked like, so the next
+                # fix is grounded in the real DOM rather than a guess. Three
+                # selectors in this file were written blind before this
+                # existed; each cost a live debugging session.
+                await self._capture_failure(artifact_dir, "delete-not-found")
+                raise
+            await self.page.wait_for_timeout(1000)
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(f"Could not delete the event: {exc}")
+
+        # Verify against the page rather than trusting the click - and settle
+        # the grid first, because an unpainted grid reads as "nothing here"
+        # and that is exactly how this reported two deletions that never
+        # happened.
+        await self.page.reload(wait_until="networkidle")
+        await self._settle_grid()
+        remaining = [e["title"] for e in await self._read_visible_events()]
+        if any(title in name for name in remaining):
+            return {
+                "ok": False,
+                "error": (
+                    f"'{title}' is still on the calendar for {date} after the delete was "
+                    "attempted. Nothing can be assumed to have been removed - tell the user "
+                    "to check their calendar."
+                ),
+            }
+
+        return {"ok": True, "message": f"Deleted '{title}' from {date}"}

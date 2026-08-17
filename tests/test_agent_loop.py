@@ -926,6 +926,242 @@ async def test_bare_text_gets_several_nudges_not_just_one(authed_page):
 
 
 @pytest.mark.asyncio
+async def test_nudges_do_not_consume_the_task_step_budget(authed_page):
+    """A nudge is a correction, not progress. Charging the step budget for
+    the model's formatting habit shortened every run it touched - measured
+    live on nemotron, which opens with prose in most runs. With max_steps=3
+    the two bare replies below would previously have left one step for the
+    whole task; the work must still complete.
+
+    The loop cannot spin on this: nudges are separately capped by max_retries.
+    """
+    script = [
+        {"role": "assistant", "content": "Some prose", "tool_calls": []},
+        {"role": "assistant", "content": "More prose", "tool_calls": []},
+        tool_call("c1", "read_balances", {}),
+        tool_call("c2", "finish", {"summary": "Done despite the prose."}),
+    ]
+    loop, llm = make_loop(authed_page, script, max_steps=3, max_retries=3)
+    result = await loop.run("tell me about my leave")
+
+    assert result == "Done despite the prose."
+    assert llm.calls == 4
+
+
+@pytest.mark.asyncio
+async def test_a_nullish_status_filter_lists_everything_instead_of_nothing(authed_page):
+    """BUG-026: the model sent the string "None" for the optional status
+    filter. It was passed straight into a string comparison, matched no row,
+    and the empty list was indistinguishable from an empty account - the agent
+    told the user "there are currently no leave requests on file for you"
+    while a pending request sat in the database."""
+    script = [
+        tool_call("c1", "read_leave_requests", {"status": "None"}),
+        tool_call("c2", "finish", {"summary": "Listed."}),
+    ]
+    loop, _ = make_loop(authed_page, script)
+    await loop.run("show me my leave")
+
+    payload = json.loads(
+        next(m["content"] for m in loop.last_messages if m.get("role") == "tool")
+    )
+    assert "requests" in payload, f"expected a real listing, got {payload}"
+    assert payload["requests"], "a null-ish filter must list everything, not nothing"
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_status_filter_fails_loudly(authed_page):
+    """A filter that cannot be honoured must not come back as an empty list -
+    silence there becomes a false statement of fact to the user."""
+    script = [
+        tool_call("c1", "read_leave_requests", {"status": "banana"}),
+        tool_call("c2", "finish", {"summary": "Could not read."}),
+    ]
+    loop, _ = make_loop(authed_page, script)
+    await loop.run("show me my banana leave")
+
+    payload = json.loads(
+        next(m["content"] for m in loop.last_messages if m.get("role") == "tool")
+    )
+    assert payload["ok"] is False
+    assert "not a leave status" in payload["error"]
+    assert "do not treat this as an empty list" in payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_leave_can_be_cancelled_by_date_without_an_id(authed_page):
+    """BUG-027: asked to cancel leave on a date, the agent demanded a request
+    id twice. The id is an internal number the user has no reason to know."""
+    from agent import browser as browser_tools
+
+    start = _distinct_weekday(11)
+    created = await browser_tools.apply_leave(authed_page, "WFH", start, start, reason="by date")
+    request_id = created["request_id"]
+    cancelled = False
+    try:
+        questions = []
+
+        async def record(question: str) -> str:
+            questions.append(question)
+            return "yes"
+
+        script = [
+            tool_call("c1", "cancel_leave", {"date": start}),
+            tool_call("c2", "finish", {"summary": "Cancelled."}),
+        ]
+        loop, _ = make_loop(authed_page, script, ask_user_fn=record)
+        await loop.run(f"cancel my leave on {start}")
+
+        payload = json.loads(
+            next(m["content"] for m in loop.last_messages if m.get("role") == "tool")
+        )
+        assert payload["ok"] is True, payload
+        cancelled = True
+
+        # The confirmation must describe the request, not just its number.
+        assert len(questions) == 1
+        assert f"#{request_id}" in questions[0]
+        assert "Work From Home" in questions[0]
+        assert "by date" in questions[0]
+    finally:
+        if not cancelled:
+            await browser_tools.cancel_leave(authed_page, request_id)
+
+
+@pytest.mark.asyncio
+async def test_a_date_matching_no_cancellable_leave_says_what_there_is(authed_page):
+    """The user is told what they actually have, rather than being asked for
+    an id (BUG-014's rule, applied here)."""
+    script = [
+        tool_call("c1", "cancel_leave", {"date": _distinct_weekday(12)}),
+        tool_call("c2", "finish", {"summary": "Nothing to cancel."}),
+    ]
+    questions = []
+
+    async def record(question: str) -> str:
+        questions.append(question)
+        return "yes"
+
+    loop, _ = make_loop(authed_page, script, ask_user_fn=record)
+    await loop.run("cancel my leave that day")
+
+    payload = json.loads(
+        next(m["content"] for m in loop.last_messages if m.get("role") == "tool")
+    )
+    assert payload["ok"] is False
+    assert "No cancellable leave covers" in payload["error"]
+    assert "asking them for a request id" in payload["error"]
+    assert questions == [], "nothing to cancel must not reach a confirmation"
+
+
+@pytest.mark.asyncio
+async def test_cancel_needs_either_an_id_or_a_date(authed_page):
+    script = [
+        tool_call("c1", "cancel_leave", {}),
+        tool_call("c2", "finish", {"summary": "Need more."}),
+    ]
+    loop, _ = make_loop(authed_page, script)
+    await loop.run("cancel something")
+
+    payload = json.loads(
+        next(m["content"] for m in loop.last_messages if m.get("role") == "tool")
+    )
+    assert payload["ok"] is False
+    assert "request_id" in str(payload)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_leave_refunds_the_balance_the_agent_reads(authed_page):
+    """Cancelling must give the days back, and the agent must *see* it.
+
+    Asserts the numbers the agent actually reads, through the same browser
+    verbs a real run uses, rather than through the API - the user's complaint
+    would be "I cancelled it but I still owe the days", and that is a claim
+    about what the agent reports, not about what the service stored.
+
+    Note this particular sequence cannot go stale: every read_balances here
+    arrives from a different page (/apply, /my-leaves), so it navigates and
+    re-fetches regardless. The staleness path is covered separately below.
+    """
+    from agent import browser as browser_tools
+
+    def annual(balances):
+        row = next(b for b in balances if b["code"] == "ANNUAL")
+        return float(row["available"])
+
+    start = _distinct_weekday(13)
+    before = annual(await browser_tools.read_balances(authed_page))
+
+    created = await browser_tools.apply_leave(
+        authed_page, "ANNUAL", start, start, reason="balance refund check"
+    )
+    request_id = created["request_id"]
+    cancelled = False
+    try:
+        during = annual(await browser_tools.read_balances(authed_page))
+        assert during == before - 1, f"a pending day should be held: {before} -> {during}"
+
+        result = await browser_tools.cancel_leave(authed_page, request_id)
+        assert result["ok"] is True
+        cancelled = True
+
+        after = annual(await browser_tools.read_balances(authed_page))
+        assert after == before, f"cancelling must refund the day: {before} -> {during} -> {after}"
+    finally:
+        if not cancelled:
+            await browser_tools.cancel_leave(authed_page, request_id)
+
+
+@pytest.mark.asyncio
+async def test_balances_reread_on_the_same_page_reflect_an_out_of_band_change(authed_page):
+    """A balance can change without the agent having navigated anywhere: a
+    manager approves, another tab cancels, a colleague's action lands. If
+    read_balances trusts the page it is already sitting on, it reports numbers
+    that were true a minute ago and the user is told they still owe days they
+    have back (BUG-025).
+
+    Mutating over the API keeps the browser on /dashboard throughout, which is
+    exactly the case a navigation would otherwise mask.
+    """
+    import httpx
+
+    from agent import browser as browser_tools
+
+    def annual(balances):
+        return float(next(b for b in balances if b["code"] == "ANNUAL")["available"])
+
+    start = _distinct_weekday(14)
+    before = annual(await browser_tools.read_balances(authed_page))
+    assert "/dashboard" in authed_page.url, "read_balances should leave us on the dashboard"
+
+    with httpx.Client(base_url=API_URL, follow_redirects=True, timeout=15) as client:
+        client.post("/api/auth/login", json={"email": "alice@corp.com", "password": "demo1234"})
+        created = client.post(
+            "/api/leaves",
+            json={
+                "leave_type": "ANNUAL",
+                "start_date": start,
+                "end_date": start,
+                "reason": "out of band",
+            },
+        )
+        assert created.status_code == 200, created.text
+        request_id = created.json()["id"]
+        try:
+            # Same page, no navigation - only a re-fetch can reveal this.
+            during = annual(await browser_tools.read_balances(authed_page))
+            assert during == before - 1, (
+                f"a balance change made while the page sat still was not seen: "
+                f"{before} -> {during}"
+            )
+        finally:
+            client.post(f"/api/leaves/{request_id}/cancel")
+
+    after = annual(await browser_tools.read_balances(authed_page))
+    assert after == before, f"the refund was not seen either: {after} != {before}"
+
+
+@pytest.mark.asyncio
 async def test_impossible_request_is_rejected_before_any_confirmation(authed_page):
     """BUG-013: the user used to be asked to confirm a request that then
     failed on an overlap. Their decision was spent on nothing, and the real

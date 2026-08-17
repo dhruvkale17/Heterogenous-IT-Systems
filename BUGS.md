@@ -963,6 +963,409 @@ never otherwise hit — which is why the observed failure count moved between
 
 ---
 
+## BUG-018: a browser flake made the agent ask for the same confirmation twice
+
+- **Found:** 2026-08-15 — reported by the user after a live run on
+  `nvidia/nemotron-3.5-lightning:free`
+  (trace [`d00148d11c36.jsonl`](traces/d00148d11c36.jsonl)): *"when I asked it
+  to create a calendar event, it failed once. It asked me to reconfirm again.
+  That should not happen."*
+- **Severity:** Medium — no wrong data written, but the confirmation gate is
+  the safety mechanism users are meant to read carefully, and asking twice for
+  one action trains them to click through it
+
+### Description
+The human confirmed `"team meeting"` on 2026-08-17 14:00–15:00 (seq 2), and
+`create_event` then failed on a Playwright timeout waiting for the
+`"Create new event"` button (seq 3) — the cold-navigation flake already
+documented in [`ncal/browser.py`](ncal/browser.py). The model retried with
+byte-identical arguments (seq 11) and the gate asked the identical question a
+second time (seq 12).
+
+### Root cause
+`_create_event_with_gate` called `_confirm()` unconditionally on every
+dispatch. It held no memory of what the human had already approved, so a
+failure that was purely environmental — not a rejection, not a change of plan
+— cost the user a second approval for the same event.
+
+### Fix
+- **Fixed:** 2026-08-15
+- **Change:** a per-run confirmation ledger in
+  [`agent/loop.py`](agent/loop.py). `_event_signature` keys on every field the
+  human is shown (title, both dates, both times, description); a signature they
+  approved whose creation then failed *before any write* is replayed without
+  re-asking. Change any field and the signature changes, so the human is asked
+  afresh about the thing that actually differs.
+- **The part that needed care:** suppressing a question is only safe if the
+  retry cannot duplicate. `ncal/browser.py` now raises a distinct
+  `EventMayExistError` for the one failure raised *after* the Save click, where
+  the CalDAV PUT has likely landed and each Save issues a fresh event UUID.
+  That case is explicitly **not** pre-confirmed — the model is told to call
+  `list_events` and verify rather than retry.
+- **Also:** `_events_created` refuses a second identical `create_event` after a
+  success, which previously would have put a silent duplicate on a real
+  calendar; and the flaky `"Create new event"` click now retries once
+  internally (strictly pre-write), so the whole scenario mostly stops arising.
+- **Regression tests:**
+  [`test_calendar_gates.py`](tests/test_calendar_gates.py) — one confirmation
+  survives a pre-write failure, a changed event is always re-confirmed, a
+  post-write failure is never silently retried, and a duplicate create is
+  refused.
+
+---
+
+## BUG-019: asked only to block the calendar, the agent started applying for leave
+
+- **Found:** 2026-08-15 — reported by the user from a live run
+  (trace [`3289fce5169a.jsonl`](traces/3289fce5169a.jsonl)): *"I asked it to
+  just block my calendar fully from 24 August to 28 August. And I gave him the
+  context that I'll be on leave for those days. But then it assumed that we
+  also need to apply leaves. I don't need to apply to leaves in this context."*
+- **Severity:** High — the agent was one confirmation away from submitting a
+  leave request onto an official record that the user never asked for
+
+### Description
+The user asked for a calendar block and mentioned being on leave as the
+*reason*. The model read the context as an instruction: it called
+`read_balances` (seq 1), then spent seq 3–6 assembling an `apply_leave`,
+asking the user for a leave type and a reason.
+
+### Root cause
+Two, and the second is the one that mattered:
+
+1. **Intent.** Prompt rule 10 said the calendar "has nothing to do with leave
+   management" but said nothing about leave being mentioned as *context* for a
+   calendar action.
+2. **Capability.** Even with perfect intent the agent could not do what was
+   asked. `create_event` takes one `date` plus a mandatory `start_time` and
+   `end_time`; there was no way to express a multi-day block at all. The best
+   it could have managed was five calls with invented times.
+
+### Fix
+- **Fixed:** 2026-08-15
+- **Change:** a new `block_calendar(start, end)` tool
+  ([`agent/prompt.py`](agent/prompt.py),
+  [`agent/loop.py`](agent/loop.py)) with the ordering enforced in code, not
+  prompt text — the mistake this project keeps relearning. Three gates:
+  completeness → **leave precondition** → confirmation. The precondition reads
+  the real leave record, accumulates coverage across all pending/approved
+  requests, and if any day in the range is uncovered returns a
+  code-generated explanation naming those exact dates and instructing the model
+  to ask the user whether to apply. **`block_calendar` cannot apply for leave
+  at all**, so "it decided for me" is structurally impossible rather than
+  discouraged.
+- `ncal.create_event` gained `end_date`, so a range is one spanning event
+  rather than one event per day. The editor always had two date fields; the old
+  code just wrote the same value into both.
+- The blocking event's title is fixed in code (`"On leave"`, 00:00–23:55),
+  because there is no user-supplied title to ground a model-chosen one against.
+- **Regression tests:**
+  [`test_calendar_gates.py`](tests/test_calendar_gates.py) — an uncovered range
+  refuses without creating or confirming anything and never applies, a covered
+  range produces exactly one multi-day event, pending leave is enough, a
+  declined confirmation creates nothing, and a backwards range is rejected
+  before anyone is asked.
+
+---
+
+## BUG-020 (test infrastructure): every manager-approval test had been dead since the Nextcloud commit
+
+- **Found:** 2026-08-15 — noticed while running the suite to verify BUG-018/019,
+  not by the suite itself reporting anything new.
+- **Severity:** Medium (test-only) — 10 tests covering the highest-risk verbs in
+  the system (deciding a third party's leave) had been passing zero assertions
+
+### Description
+`cc1c711` made `ncal_base_url` a required argument of `AgentLoop.__init__` but
+never updated `tests/test_approvals.py`'s `make_loop`. Every test there died at
+construction with `TypeError: AgentLoop.__init__() missing 1 required
+positional argument`, verified against a clean worktree at that commit.
+
+Because they died before their `finally` blocks, they also stopped cleaning up
+after themselves — Bob accumulated 10 live leave requests, which now collide
+with `_bob_workday` slots and fail the fixtures on overlap. This is BUG-017's
+mechanism, made worse by the tests being dead.
+
+### Fix
+- **Fixed:** 2026-08-15 (partially)
+- **Change:** `make_loop` now passes `ncal_base_url`
+  ([`test_approvals.py`](tests/test_approvals.py)), and
+  `test_manager_tools_are_hidden_from_employees` asserts the *relationship*
+  (`manager - employee == MANAGER_TOOL_NAMES`) instead of two hardcoded counts
+  that had silently gone stale twice as tools were added.
+- **Leaked data cleared:** the 10 requests stranded on Bob's account (all
+  carrying `reason="fixture"`, the default in `_create_pending_for_bob`) were
+  cancelled through the real API, and `test_approvals.py` then went from 0
+  meaningful assertions to **16/16 passing**. Two further leaks blocking other
+  tests were cleared the same way — #63 on 2026-11-13 (`_free_weekday(90)`,
+  self-leaked by `test_apply_and_cancel_round_trip`) and #5 on 2026-12-23.
+  The seeded rows were left untouched: the seeder creates exactly three
+  requests for Alice, so anything beyond those is leakage.
+- **Confirms the causal chain.** After the fix the approvals tests ran to
+  completion, their `finally` blocks executed, and they leaked *nothing* on
+  the next run. The stranded data was a symptom of the `TypeError`, not an
+  independent problem.
+- **Not fixed — still open.** The suite is not yet order-independent:
+  `test_cancel_already_started_leave_is_rejected` passes in isolation and
+  fails in a full run (it depends on seeded request #1 still being reachable
+  on a My Leaves page that every other test has been adding rows to). That is
+  BUG-017's outstanding item, unchanged — the durable fix is per-test rollback
+  or bringing the last raw-date tests into an allocator.
+- **Note for whoever picks this up:** `tests/test_calendar_gates.py` shows the
+  self-healing alternative — `_free_window` reads the live list and picks a
+  range nothing occupies, so it cannot collide with leftovers at all.
+
+---
+
+## BUG-021: the fix for the login reload loop reported "signed in" unconditionally
+
+- **Found:** 2026-08-15, while live-testing BUG-018 — `create_event` failed six
+  times looking for a button on what turned out to be Nextcloud's login page,
+  and no sign-in prompt was ever shown. Nextcloud's own access log gave it
+  away: every `GET /apps/calendar/...` answered `303 → /login`.
+- **Severity:** High — silent, and it disabled every calendar tool
+- **Self-inflicted:** introduced earlier the same day by the fix for the
+  reload loop (see below).
+
+### Description
+`is_signed_in()` navigates the page and reads `page.url`, which is correct but
+unusable while a human is typing into that same page — polling it every 0.5s
+re-navigated the login form out from under them ("it's reloading itself
+indefinitely"). The replacement, `is_signed_in_probe()`, asked out-of-band:
+
+```python
+resp = await self.page.request.get(f"{self.base_url}/apps/calendar")
+return "/login" not in resp.url
+```
+
+### Root cause
+Wrong twice over, and the two errors hid each other:
+1. `APIResponse.url` reports the URL that was **requested**, not the redirect
+   target — so it never contains `/login` regardless of what happened.
+2. Nextcloud answers a non-browser request with a bare **401** and no redirect
+   at all, so there was no `/login` to find in the first place.
+
+The check therefore returned `True` unconditionally.
+
+### Fix
+- **Fixed:** 2026-08-15
+- **Change:** [`ncal/browser.py`](ncal/browser.py) — ask Nextcloud's own
+  identity endpoint (`/ocs/v2.php/cloud/user`) and trust the status code.
+  Deliberately errs toward "signed out": a false negative costs one sign-in
+  prompt, a false positive is the silent failure above.
+- **Verified live:** the next run correctly emitted "Your Nextcloud session has
+  expired", the human signed in, and `create_event` succeeded — the first
+  successful live calendar write.
+- **Regression tests:** three in
+  [`test_calendar_gates.py`](tests/test_calendar_gates.py), including the 401
+  case that reproduces the exact false positive.
+
+---
+
+## BUG-022: an event was saved with a title the human never confirmed
+
+- **Found:** 2026-08-16 — reading the CalDAV record after a successful live
+  run. The confirmation said `"team lunch"`; the calendar holds
+  `SUMMARY:team lunchAug 20\, 2026`.
+- **Severity:** High — the tool reported success with the right title while
+  the wrong one was written
+
+### Description
+`create_event` returned `ok: True` and the message
+`Created 'team lunch' on 2026-08-20 12:00-13:00`. The datepicker's own display
+string had been appended into the Title field, and nothing compared the form's
+contents to what the human had approved before saving it.
+
+### Root cause
+The editor is a Vue app and text meant for one field occasionally lands in
+another — the failure mode this module's docstring already described ("a stray,
+wrong-field fill landed in the title box"), which scoping to `.event-popover`
+was supposed to prevent and did not. The deeper cause is the missing check:
+`_set_time` has verified its own result since it was written, but the title and
+date fills were trusted.
+
+**Verification gap, not just a selector bug.** Every other mutation here is
+checked against reality — the verified-outcome ledger, approval confirmations
+read from the live queue. `create_event` verified only that nothing threw.
+
+### Fix
+- **Fixed:** 2026-08-16
+- **Change:** `_verify_text_field` in [`ncal/browser.py`](ncal/browser.py) reads
+  the title back immediately before Save, corrects it once, and raises rather
+  than saving if it still disagrees. Everything happens pre-Save, so a
+  correction costs nothing and a failure writes nothing.
+- **Regression tests:** corrected-in-place, uncorrectable-so-refuses, and
+  already-correct-so-left-alone.
+- **Still open:** the corrupted event is on the calendar and needs removing —
+  which is what BUG-023 makes possible.
+
+---
+
+## BUG-023: no way to delete a calendar event
+
+- **Found:** 2026-08-16 — user asked the agent to delete an event
+  (trace [`2597c6b82e27.jsonl`](traces/2597c6b82e27.jsonl)). It read the
+  calendar three times, then correctly reported it has no such tool.
+- **Severity:** Medium — an asymmetry that became urgent with BUG-022 sitting
+  on the calendar
+
+### Description
+The agent could create single events and block whole ranges, but not remove
+anything. Every calendar mistake was permanent as far as the agent was
+concerned.
+
+### Fix
+- **Fixed:** 2026-08-16
+- **Change:** `delete_event(title, date)` in
+  [`ncal/browser.py`](ncal/browser.py) plus `_delete_event_with_gate` in
+  [`agent/loop.py`](agent/loop.py). The title must match exactly — no fuzzy
+  matching, because deleting the wrong event cannot be undone — and the
+  browser layer **re-reads the day afterwards** and refuses to report success
+  while the event is still there.
+- A successful delete also clears that signature from `_events_created`, so an
+  event may legitimately be created again in the same run.
+- **Regression tests:** confirmation required, decline deletes nothing, a
+  no-op delete is reported as failure, bad arguments never reach a
+  confirmation, and create→delete→create is not refused as a duplicate.
+
+---
+
+## BUG-024: the bare-text nudge spent the task's step budget
+
+- **Found:** 2026-08-16 — the nudge fired in all three live runs on
+  `nvidia/nemotron-3.5-lightning:free`, which opens with prose most of the time.
+- **Severity:** Low — no wrong behaviour, but every affected run lost budget
+
+### Description
+Each nudge ran `step += 1`, so a model whose formatting habit costs two nudges
+started every task with 10 of its 12 steps left.
+
+### Fix
+- **Fixed:** 2026-08-16
+- **Change:** [`agent/loop.py`](agent/loop.py) — the nudge no longer consumes a
+  step. It cannot loop: `nudges_used` is separately capped by `max_retries`.
+- **Regression test:** two bare replies still complete the task with
+  `max_steps=3`.
+
+---
+
+## BUG-025: pages never re-fetched, so tools read a stale list
+
+- **Found:** 2026-08-16 — chasing "No cancel button for request #270 (already
+  resolved, or wrong id)" on a request created seconds earlier. Then again when
+  a fixture booked leave straight over request #301, which it had just failed
+  to see.
+- **Severity:** High — reads silently returned incomplete data, and the
+  resulting errors described the wrong problem
+
+### Description
+`_ensure_on` navigates only when the SPA is not already on the target path.
+When it is, nothing re-fetches, so the rendered list — and its cached query —
+can be older than the database. A row written since the last render is simply
+absent, and the tool then reports something that reads like a product fact
+("already resolved, or wrong id") rather than a stale page.
+
+This is the same staleness [`ncal/browser.py`](ncal/browser.py) documents for
+Nextcloud's Vue router, in the LMS SPA.
+
+### Fix
+- **Fixed:** 2026-08-16
+- **Change:** `_ensure_on(page, key, fresh=True)` in
+  [`agent/browser.py`](agent/browser.py) hard-reloads **and** waits for the
+  rows to paint (`_settle_rows`). Reloading alone is not enough and was tried
+  first: `networkidle` only says the network went quiet, and reading during
+  React's render returns a short list indistinguishable from a real one — that
+  attempt broke passing tests before being replaced with this.
+- Applied to the read paths and `cancel_leave`. Deliberately **not** applied to
+  `decide_leave`: a decision acts on the queue the manager was actually shown,
+  which is what its confirmation was built from, and reloading there also
+  defeats BUG-016's guarantee that an API rejection reaches them as a banner.
+- **Effect on BUG-017:** with this fixed and the database reset, the full suite
+  passed **179/179 twice in a row** — the first clean runs on record. The
+  "intermittent date collisions" were substantially this: fixtures and tests
+  choosing dates from lists that were missing rows.
+
+---
+
+## BUG-026: an unusable status filter reported "you have no leave requests"
+
+- **Found:** 2026-08-16 — user testing cancellation by date
+  (trace [`8acdf6c77759.jsonl`](traces/8acdf6c77759.jsonl))
+- **Severity:** High — the agent stated something false about the user's own
+  records, and then acted on it
+
+### Description
+The model called `read_leave_requests({"status": "None"})` — Python's `repr`
+of `None` leaking out as a **string**. `read_leave_requests` filters with
+`if status and row_status != status`, and `"None"` is truthy, so every row was
+filtered out. The empty list was indistinguishable from an empty account, and
+the agent told the user:
+
+> "I've checked your leave requests, and there are currently no leave requests
+> on file for you."
+
+A pending casual leave (#3, 30 August) was in the database the whole time. The
+run then spent two `ask_user` turns demanding a request id for a request it
+had been told did not exist.
+
+### Root cause
+`_validate_call` checks only that *required* arguments are present — it does
+not check enums, so the schema's `enum: [..., null]` never constrained
+anything at runtime. An out-of-range filter therefore silently degraded into
+"no rows" rather than an error.
+
+### Fix
+- **Fixed:** 2026-08-16
+- **Change:** `_normalize_status_filter` in [`agent/loop.py`](agent/loop.py).
+  Null-ish spellings (`"None"`, `"null"`, `""`, `"all"`, …) mean *no filter*
+  and list everything; anything else that is not a real status returns an
+  error naming the valid options and saying explicitly **"do not treat this as
+  an empty list"**. Status matching is now case-insensitive too.
+- **Regression tests:** a null-ish filter lists everything; an unusable one
+  fails loudly.
+- **Wider lesson:** the schema said `enum`, and nothing enforced it. A schema
+  is documentation for the model, not a runtime guarantee — the same lesson as
+  "a prompt rule is not enforcement", one layer down.
+
+---
+
+## BUG-027: cancelling leave demanded a request id the user had no reason to know
+
+- **Found:** 2026-08-16 — same session, same trace. *"I wanted to be able to
+  identify a leave just from the date."*
+- **Severity:** Medium — the task was achievable but only after the user
+  supplied information the agent could have looked up itself
+
+### Description
+`cancel_leave` took `request_id` and nothing else, so a user who said "cancel
+my leave on 30 August" got asked twice for an id:
+
+> "To cancel a leave request, I need the specific request ID number."
+
+The confirmation was no better — `"The agent wants to cancel leave request #3.
+Confirm cancellation? (yes/no)"` names a number and nothing about what is
+being lost.
+
+### Fix
+- **Fixed:** 2026-08-16
+- **Change:** `cancel_leave` now accepts `request_id` **or** `date`
+  ([`agent/prompt.py`](agent/prompt.py)), and `_cancel_leave_with_gate`
+  ([`agent/loop.py`](agent/loop.py)) resolves a date against the live list:
+  one match proceeds, none returns a code-generated message naming every
+  cancellable request the user *does* have, and several returns them for an
+  `ask_user` to disambiguate.
+- The id path is now checked too — a request that is not cancellable is
+  refused with the real list rather than failing at the button.
+- **The confirmation is built from the record**, the same principle as the
+  approval confirmations: type, real dates, day count, status and the user's
+  own reason, instead of an opaque `#3`.
+- Prompt rule 4 now says outright: never ask the user for a request id.
+- **Regression tests:** cancel by date with no id (and the confirmation
+  describes the request), a date matching nothing reports what there is
+  without asking for an id, and neither argument is refused.
+
+---
+
 ## Known non-bugs (logged so they aren't rediscovered)
 - **The `screenshot` tool captures real pixels but the model never sees
   them** — `llm.py` only sends text to LM Studio, no image content blocks.

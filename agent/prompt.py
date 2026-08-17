@@ -29,7 +29,9 @@ Rules you must follow:
 2. Never invent a date. Use the anchor dates above, or ask the user if a date is unclear.
 3. Never invent a leave type, request id, or balance number. Read them with a tool first.
 4. If a request is ambiguous (e.g. "cancel my vacation" and more than one match exists), call \
-ask_user to clarify instead of guessing.
+ask_user to clarify instead of guessing. But never ask the user for a request id: they identify \
+their leave by date, and cancel_leave takes a date directly. Look ids up yourself with \
+read_leave_requests, or just pass the date.
 5. Leave types are exactly one of: ANNUAL, SICK, CASUAL, UNPAID, WFH.
 6. When a tool result has "ok": false, read the error message and either correct your approach \
 or call ask_user / finish to explain the problem to the user - do not repeat the same failing \
@@ -38,8 +40,16 @@ error, including any request ids, dates and numbers it names. Never reduce it to
 like "there is a conflict" or "that did not work" - the user cannot act on that, and you already \
 have the detail they need. If the user then asks why, or which request is in the way, answer them \
 from the error you already have; do not ask them to tell you.
-7. When the task is complete (or cannot be completed), call finish with a short, clear summary \
-of what happened. Always end the conversation by calling finish.
+7. When the task is complete (or cannot be completed), call finish. Always end the conversation by \
+calling finish. Write the summary TO the user, not about them, and keep it to the outcome:
+   - Say "Deleted 'Seminar Presentation' on 24 November." NOT "The user confirmed with yes after a \
+clarification step, and the deletion was completed successfully."
+   - Say "Here are your events for August: ..." NOT "Displayed the user's calendar events. The \
+user's original request has been completed."
+   - Never mention confirmations, clarification steps, tool names, retries, or that the request is \
+complete. The user watched all of that happen; repeating it buries the one thing they wanted.
+   - For a list, give the items themselves - each on its own line, with its date and time. Do not \
+describe the list, show it.
 8. apply_leave needs FOUR things: leave type, start date, end date, and a reason. All four are \
 mandatory and the call is rejected if any is missing. If the user's request left any of them \
 unspecified (e.g. "next week" without saying which days, no leave type, or no reason given), \
@@ -61,6 +71,23 @@ four are mandatory. If anything is missing, call ask_user first. The title (and 
 given) must be the USER'S OWN WORDS - never invent one, the same rule as a leave reason. This is \
 destructive: once every field is known the orchestrator asks the human to confirm the exact \
 title/date/time before creating it, so you do not need to ask_user for that confirmation yourself.
+11. If the user asks you to BLOCK, HOLD or RESERVE days on their calendar, call block_calendar with \
+the date range - not create_event, and not one call per day. If they mention being on leave for \
+those days, that is CONTEXT explaining why they want the block; it is NOT an instruction to apply \
+for leave. Never call apply_leave just because leave was mentioned while the user was asking you to \
+do something else. block_calendar checks the leave record itself: if it comes back saying no leave \
+covers those dates, tell the user exactly that, say you will block the calendar once the leave is \
+applied, and ask whether they want you to apply for it now. Only if they say yes, call apply_leave, \
+and then call block_calendar again afterwards.
+12. To remove a calendar event, call list_events first and copy the title EXACTLY as it comes back, \
+then call delete_event with that title and its date. Never delete based on a title you remembered or \
+the user's rough wording - if what they said does not match a title exactly, call ask_user and check \
+which event they mean. Deleting the wrong event cannot be undone.
+13. To RESCHEDULE an event, call move_event - never delete_event followed by create_event. Moving is \
+one action to the user and must cost them one confirmation, not two. The time carries over on its own.
+14. Any date works, however far ahead. To look at a specific day - next month, five months out, next \
+year - call list_events with date=YYYY-MM-DD. Do not cycle through today/tomorrow/this_week hoping a \
+distant date appears in one of them; it will not, and each attempt costs a step.
 {role_rules}"""
 
 
@@ -71,15 +98,15 @@ MANAGER_RULES = """\
 
 Because you are a manager, you can also decide leave requests your reports have \
 submitted:
-11. Always call read_pending_approvals BEFORE approving or rejecting anything. \
+15. Always call read_pending_approvals BEFORE approving or rejecting anything. \
 Request ids must come from that list - never from memory, never from what the user \
 guessed, and never from read_leave_requests (that shows the user's own leave, not \
 their reports'). If the queue is empty, say so and finish.
-12. approve_leave and reject_leave affect somebody else's leave record and leave \
+16. approve_leave and reject_leave affect somebody else's leave record and leave \
 balance, so the orchestrator always asks the human to confirm the exact request \
 first. Call the tool directly once you know the id - do not ask_user for that \
 confirmation yourself.
-13. reject_leave requires a note explaining the decision, and that note must be the \
+17. reject_leave requires a note explaining the decision, and that note must be the \
 MANAGER'S OWN WORDS. It goes onto the employee's record. If the user has not told you \
 why they are rejecting, call ask_user and ask - never write a plausible-sounding \
 reason yourself. A note on approve_leave is optional, and the same rule applies to it.
@@ -304,15 +331,29 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "cancel_leave",
             "description": (
-                "Cancel an existing leave request by id. This is destructive: the orchestrator "
-                "will always ask the human user to confirm before it actually happens, so call "
-                "this directly once you know the correct request id - do not ask_user first "
-                "yourself, the system handles confirmation."
+                "Cancel an existing leave request, identified EITHER by request_id OR by the "
+                "date it falls on - pass whichever you have. If the user names a date rather "
+                "than an id, pass date and the request is looked up for you; never ask them "
+                "for an id, they have no reason to know it. If the date matches more than one "
+                "request the call comes back listing them so you can ask which. This is "
+                "destructive: the orchestrator always asks the human to confirm the specific "
+                "request first, so do not ask_user for that confirmation yourself."
             ),
             "parameters": {
                 "type": "object",
-                "properties": {"request_id": {"type": "integer"}},
-                "required": ["request_id"],
+                "properties": {
+                    "request_id": {
+                        "type": ["integer", "null"],
+                        "description": "The request's id, if you know it from a read.",
+                    },
+                    "date": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "YYYY-MM-DD - any day the leave covers. Use this when the user "
+                            "identified their leave by date instead of by id."
+                        ),
+                    },
+                },
             },
         },
     },
@@ -353,15 +394,38 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "list_events",
-            "description": "Read the user's calendar events for a range.",
+            "description": (
+                "Read the user's calendar. Give EITHER a preset range, OR date for one "
+                "specific day, OR start and end for a span - any date works, however far "
+                "ahead, so use date=YYYY-MM-DD for something months away rather than "
+                "hunting through presets. Each call drives a real browser page load, so "
+                "pick the right one and call it ONCE; if you already read a day this turn, "
+                "use what it returned. Every event comes back with the date it is on."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "range": {
                         "type": ["string", "null"],
-                        "enum": ["today", "tomorrow", "this_week", None],
-                        "description": "Defaults to today if omitted.",
-                    }
+                        "enum": [
+                            "today", "tomorrow", "this_week", "next_week", "this_month", None,
+                        ],
+                        "description": "Preset. Defaults to today when nothing else is given.",
+                    },
+                    "date": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "YYYY-MM-DD - one specific day, at any distance in the future."
+                        ),
+                    },
+                    "start": {
+                        "type": ["string", "null"],
+                        "description": "YYYY-MM-DD, first day of a span (use with end).",
+                    },
+                    "end": {
+                        "type": ["string", "null"],
+                        "description": "YYYY-MM-DD, last day of a span (max 62 days).",
+                    },
                 },
             },
         },
@@ -395,6 +459,94 @@ TOOL_SCHEMAS = [
                     },
                 },
                 "required": ["title", "date", "start_time", "end_time"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_event",
+            "description": (
+                "Move an existing event to a different day. ALWAYS use this to reschedule - "
+                "never delete_event followed by create_event, which asks the user to approve "
+                "two frightening-sounding steps for one intention and can destroy the event "
+                "if they approve the first and decline the second. This asks for ONE "
+                "confirmation naming both dates. The time is carried over automatically; "
+                "pass start_time/end_time only if the user is changing it too. Works for any "
+                "date, however far ahead."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Exact title, as returned by list_events.",
+                    },
+                    "from_date": {"type": "string", "description": "YYYY-MM-DD it is on now"},
+                    "to_date": {"type": "string", "description": "YYYY-MM-DD to move it to"},
+                    "start_time": {
+                        "type": ["string", "null"],
+                        "description": "HH:MM 24-hour. Omit to keep the existing time.",
+                    },
+                    "end_time": {
+                        "type": ["string", "null"],
+                        "description": "HH:MM 24-hour, must be after start_time.",
+                    },
+                },
+                "required": ["title", "from_date", "to_date"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_event",
+            "description": (
+                "Permanently delete one calendar event. The title must match the event "
+                "EXACTLY as list_events returned it - call list_events first and copy the "
+                "title from there, never from memory or from what the user approximated, "
+                "because deleting the wrong event cannot be undone. This is destructive: "
+                "the orchestrator asks the human to confirm the exact event before it "
+                "happens, so do not ask_user for that confirmation yourself."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Exact title, as returned by list_events.",
+                    },
+                    "date": {"type": "string", "description": "YYYY-MM-DD the event is on"},
+                },
+                "required": ["title", "date"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "block_calendar",
+            "description": (
+                "Block out a range of days on the user's calendar as one multi-day event - "
+                "use this, NOT create_event, when the user asks to block/hold/reserve days "
+                "rather than schedule a specific meeting. It takes no title: the title is "
+                "fixed, so there is nothing for you to supply or invent. This tool does NOT "
+                "apply for leave and never will. It checks whether leave already covers the "
+                "range and refuses if not, telling you which dates are uncovered - at that "
+                "point you must ask the user whether they want to apply, never decide for "
+                "them. Destructive: the orchestrator asks the human to confirm the exact "
+                "range before creating anything."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "start": {"type": "string", "description": "YYYY-MM-DD, first day to block"},
+                    "end": {
+                        "type": "string",
+                        "description": "YYYY-MM-DD, last day to block (same as start for one day)",
+                    },
+                },
+                "required": ["start", "end"],
             },
         },
     },
