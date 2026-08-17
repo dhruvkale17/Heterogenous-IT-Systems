@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Browser Agent</title>
+<link rel="stylesheet" href="/static/v2/styles.css" />
+</head>
+<body>
+<div class="app">
+
+  <!-- Past runs. Each trace file on disk is one row here. -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-head">
+      <div class="brand">
+        <span class="brand-mark">◆</span>
+        <span>Browser Agent</span>
+      </div>
+      <button class="new-chat" id="newChat" title="Start a new task">New task</button>
+    </div>
+
+    <div class="session-list" id="sessionList">
+      <div class="empty-note">Loading past sessions…</div>
+    </div>
+
+    <div class="sidebar-foot">
+      <label class="reauth">
+        <input type="checkbox" id="forceReauth" />
+        <span>Force re-authentication</span>
+      </label>
+      <a class="switch-link" href="/">Switch to classic console →</a>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn" id="toggleSidebar" title="Toggle sidebar">☰</button>
+        <div>
+          <div class="title" id="convTitle">New task</div>
+          <div class="subtitle" id="connState">connecting…</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <!-- Live cost. Updates on every usage event. -->
+        <div class="meter" id="meter" hidden>
+          <span class="meter-num" id="meterTokens">0</span>
+          <span class="meter-label">tokens</span>
+          <span class="meter-sep">·</span>
+          <span class="meter-num" id="meterTurns">0</span>
+          <span class="meter-label">turns</span>
+        </div>
+        <button class="ghost-btn" id="toggleTrace">Show trace</button>
+      </div>
+    </header>
+
+    <div class="scroll" id="scroll">
+      <div class="thread" id="thread">
+        <div class="welcome" id="welcome">
+          <h1>What can I do for you?</h1>
+          <p>I operate your leave management system and calendar through a real browser.</p>
+          <div class="suggestions">
+            <button class="chip" data-q="What's on my calendar this week?">What's on my calendar this week?</button>
+            <button class="chip" data-q="Show me my leave balances">Show me my leave balances</button>
+            <button class="chip" data-q="Apply for 2 days annual leave next Monday">Apply for annual leave</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Raw event timeline, hidden until asked for. -->
+      <div class="trace-drawer" id="traceDrawer" hidden>
+        <div class="trace-head">Raw trace</div>
+        <div class="trace-body" id="traceBody"></div>
+      </div>
+    </div>
+
+    <div class="composer-wrap">
+      <div class="composer" id="composer">
+        <textarea id="input" rows="1" placeholder="Ask the agent to do something…"></textarea>
+        <button id="send" class="send-btn" title="Send">↑</button>
+      </div>
+      <div class="composer-hint" id="hint">Enter to send · Shift+Enter for a new line</div>
+    </div>
+  </main>
+</div>
+
+<script src="/static/v2/app.js"></script>
+</body>
+</html>

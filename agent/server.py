@@ -10,25 +10,31 @@ Protocol (JSON frames over /ws):
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import uuid
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 load_dotenv()
 
 from .browser import AgentBrowser, AuthTimeoutError  # noqa: E402
-from .events import ERROR, EventEmitter  # noqa: E402
+from .events import ERROR, USER_MESSAGE, EventEmitter  # noqa: E402
 from .loop import AgentLoop  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 TRACES_DIR = ROOT / "traces"
 STORAGE_STATE_PATH = ROOT / "agent" / ".storage" / "storage_state.json"
 CONSOLE_HTML = Path(__file__).resolve().parent / "console" / "index.html"
+# The newer console lives outside agent/ on purpose: it is an alternative
+# front end for the same WebSocket protocol, not a replacement, and both are
+# served at once so either can be used without a rebuild or a config change.
+FEATURE_DIR = ROOT / "feature"
 
 WEB_URL = os.getenv("LMS_WEB_URL", "http://localhost:5173")
 API_URL = f"http://localhost:{os.getenv('LMS_API_PORT', '8010')}"
@@ -38,6 +44,8 @@ NEXTCLOUD_URL = os.getenv("NEXTCLOUD_URL", "http://localhost:8080")
 app = FastAPI(title="Browser Agent Console")
 TRACES_DIR.mkdir(exist_ok=True)
 app.mount("/traces", StaticFiles(directory=str(TRACES_DIR)), name="traces")
+FEATURE_DIR.mkdir(exist_ok=True)
+app.mount("/static/v2", StaticFiles(directory=str(FEATURE_DIR)), name="feature")
 
 
 @app.get("/")
@@ -45,9 +53,102 @@ def index():
     return FileResponse(str(CONSOLE_HTML))
 
 
+@app.get("/v2")
+def index_v2():
+    return FileResponse(str(FEATURE_DIR / "index.html"))
+
+
 @app.get("/api/health")
 def health():
     return {"ok": True}
+
+
+# --- session history -------------------------------------------------------
+#
+# Each run already writes traces/{run_id}.jsonl. These endpoints read that
+# directory back so a past run can be listed and reopened, rather than the
+# console only ever knowing about the conversation in front of it.
+
+
+def _summarize_trace(path: Path) -> Optional[dict]:
+    """Reduce one trace file to the row the session list needs.
+
+    Reads the whole file rather than the first line or two: the title comes
+    from the head and the outcome and cost from the tail, and a run is only
+    worth listing if it got far enough to have either.
+    """
+    title = outcome = None
+    started = ended = None
+    usage: dict = {}
+    steps = 0
+    failed = False
+
+    try:
+        with path.open() as fh:
+            for line in fh:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # a run killed mid-write leaves a partial line
+                kind, payload = event.get("type"), event.get("payload") or {}
+                ts = event.get("ts")
+                if started is None:
+                    started = ts
+                ended = ts or ended
+                if kind == USER_MESSAGE and not title:
+                    title = (payload.get("text") or "").strip()
+                elif kind == "tool_call":
+                    steps += 1
+                elif kind == "final":
+                    outcome = (payload.get("text") or payload.get("summary") or "").strip()
+                    usage = payload.get("usage") or {}
+                elif kind == "error":
+                    failed = True
+    except OSError:
+        return None
+
+    if started is None:
+        return None
+    return {
+        "id": path.stem,
+        # Traces written before user_message existed have no request to show;
+        # the outcome is a better fallback than a bare id.
+        "title": title or (outcome[:80] if outcome else "Untitled run"),
+        "started_at": started,
+        "ended_at": ended,
+        "steps": steps,
+        "tokens": usage.get("total") or 0,
+        "status": "error" if failed else ("done" if outcome else "incomplete"),
+    }
+
+
+@app.get("/api/sessions")
+def list_sessions(limit: int = 50):
+    rows = []
+    for path in TRACES_DIR.glob("*.jsonl"):
+        row = _summarize_trace(path)
+        if row:
+            rows.append(row)
+    rows.sort(key=lambda r: r["started_at"], reverse=True)
+    return {"sessions": rows[:limit]}
+
+
+@app.get("/api/sessions/{run_id}")
+def get_session(run_id: str):
+    # Resolved against the traces directory rather than joined blindly: the
+    # id arrives from a URL, and a stem with path separators in it must not
+    # be able to reach outside.
+    path = (TRACES_DIR / f"{Path(run_id).name}.jsonl").resolve()
+    if not str(path).startswith(str(TRACES_DIR.resolve())) or not path.exists():
+        raise HTTPException(status_code=404, detail=f"No such session: {run_id}")
+    events = []
+    with path.open() as fh:
+        for line in fh:
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return {"id": run_id, "events": events}
 
 
 class ConnectionSession:
@@ -83,6 +184,10 @@ class ConnectionSession:
         async with self._task_lock:
             run_id = uuid.uuid4().hex[:12]
             emitter = EventEmitter(run_id, TRACES_DIR, sink=self.send)
+            # First event in every trace, so a stored run carries what was
+            # asked and not merely what was done - that is what gives the
+            # session list a title.
+            await emitter.emit(USER_MESSAGE, {"text": text})
             try:
                 if self.browser is None:
                     self.browser = AgentBrowser(WEB_URL, STORAGE_STATE_PATH)

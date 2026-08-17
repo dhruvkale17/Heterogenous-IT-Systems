@@ -16,6 +16,10 @@ from typing import Any, Awaitable, Callable, Optional
 
 EventType = str  # one of the constants below
 
+# The task the human asked for, recorded as the run's first event. Without
+# it a trace could show every action taken and not what was requested, so a
+# stored run had no title and could not be replayed in context.
+USER_MESSAGE = "user_message"
 THOUGHT = "thought"
 TOOL_CALL = "tool_call"
 TOOL_RESULT = "tool_result"
