@@ -82,6 +82,9 @@
   /* A tool that reported ok:false read as a success: the row kept the default
      colour and a green tick, with only the word "failed" to contradict it. */
   .t-failed .trace-label { color: var(--amber); }
+  /* Cost is context for the run, not part of its story - dimmed so a long
+     trace still reads as the sequence of actions it is. */
+  .t-usage .trace-label { color: var(--dim); }
   .t-final .trace-label { color: var(--green); font-weight: 600; }
   .t-auth_ok .trace-label { color: var(--green); }
   .t-awaiting_auth .trace-label { color: var(--amber); }
@@ -139,7 +142,10 @@
     ask_user: "❓",
     error: "❌",
     final: "🏁",
+    usage: "🪙",
   };
+
+  const num = (n) => (n || 0).toLocaleString();
 
   // A tool result is only "ok" if it did not explicitly report otherwise.
   // Read tools return their payload with no `ok` key at all, so absence has
@@ -198,14 +204,24 @@
         return payload.message;
       case "auth_ok":
         return describeAuth(payload);
+      case "usage": {
+        // Reasoning tokens are called out because on a reasoning model they
+        // are most of the output and none of it reaches the user.
+        const think = payload.reasoning ? `, ${num(payload.reasoning)} thinking` : "";
+        return `turn ${payload.turn}: ${num(payload.total)} tokens `
+             + `(${num(payload.prompt)} in, ${num(payload.completion)} out${think})`;
+      }
       case "screenshot":
         return "screenshot captured";
       case "ask_user":
         return `ask_user: ${payload.question}`;
       case "error":
         return payload.message;
-      case "final":
-        return payload.summary;
+      case "final": {
+        const u = payload.usage || {};
+        const cost = u.total ? `  ·  ${num(u.total)} tokens over ${u.turns} turn(s)` : "";
+        return `${payload.summary}${cost}`;
+      }
       default:
         return type;
     }

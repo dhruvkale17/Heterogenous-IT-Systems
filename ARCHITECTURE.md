@@ -309,6 +309,19 @@ Because every guardrail lives in code and emits a `retry` or rejection event whe
 
 Swap the model, run a fixed set of tasks, and count the rejections — invented reasons, weekday mismatches, bare-text nudges. That gives an empirical answer to which guardrails are still load-bearing and which can be safely relaxed, rather than a guess.
 
+**Traces now carry cost as well as behaviour.** Every turn emits a `usage` event (prompt / completion / reasoning tokens), and each run's total lands on `final`, so the same fixed task set compares models on price and quality together rather than one at a time.
+
+What that immediately exposes is where the bill actually comes from, which is not the user's data:
+
+| | measured |
+|---|---|
+| Fixed prefix — system prompt + tool schemas | **4,875 tokens** (employee), **5,517** (manager) |
+| Tool results in a median run | **~124 tokens** |
+| Reasoning tokens per turn, `nvidia/nemotron` | **~900**, even for a trivial call |
+| Median run (3 turns) | **~18,000 tokens** |
+
+Two structural facts follow. The loop is **stateless**, so a three-turn task re-sends that prefix three times — most of the input cost is instructions, not information. And on a reasoning model the majority of output tokens are thinking the user never sees, which is why request-capped free tiers (50/day ≈ 16 runs) run out long before anything else does.
+
 ---
 
 ## 10. Development methodology

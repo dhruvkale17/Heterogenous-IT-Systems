@@ -17,6 +17,37 @@ class LLMError(Exception):
     pass
 
 
+def _normalize_usage(raw: Any) -> Optional[Dict[str, Any]]:
+    """Flatten one provider's usage block into the few fields we care about.
+
+    Providers agree on prompt/completion/total and disagree on everything
+    else, so the interesting extras are dug out by hand rather than passed
+    through: `reasoning` is nested under completion_tokens_details and is the
+    figure that actually explains a reasoning model's bill - measured at ~900
+    tokens per call on nvidia/nemotron even for a trivial tool call, which is
+    most of its output and none of it visible to the user.
+
+    Returns None when a provider reports nothing, so a missing usage block
+    stays distinguishable from a genuine zero.
+    """
+    if not isinstance(raw, dict):
+        return None
+    details = raw.get("completion_tokens_details") or {}
+    usage: Dict[str, Any] = {
+        "prompt": raw.get("prompt_tokens") or 0,
+        "completion": raw.get("completion_tokens") or 0,
+        "total": raw.get("total_tokens") or 0,
+    }
+    if not usage["total"]:
+        usage["total"] = usage["prompt"] + usage["completion"]
+    reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if reasoning:
+        usage["reasoning"] = reasoning
+    if raw.get("cost"):
+        usage["cost"] = raw["cost"]
+    return usage
+
+
 class LLMClient:
     def __init__(
         self,
@@ -33,6 +64,11 @@ class LLMClient:
             temperature if temperature is not None else float(os.getenv("LLM_TEMPERATURE", "0.1"))
         )
         self._client = httpx.AsyncClient(timeout=timeout)
+        # The token cost of the most recent turn. Kept on the client rather
+        # than returned alongside the message so that every existing caller
+        # (and every test's stand-in LLM) keeps working unchanged - readers
+        # opt in via getattr.
+        self.last_usage: Optional[Dict[str, Any]] = None
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -70,6 +106,7 @@ class LLMClient:
             raise LLMError(f"LLM returned HTTP {resp.status_code}: {resp.text[:500]}")
 
         data = resp.json()
+        self.last_usage = _normalize_usage(data.get("usage"))
         choices = data.get("choices") or []
         if not choices:
             raise LLMError(f"LLM response had no choices: {data}")

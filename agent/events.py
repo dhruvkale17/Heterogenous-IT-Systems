@@ -26,6 +26,12 @@ SCREENSHOT = "screenshot"
 ASK_USER = "ask_user"
 ERROR = "error"
 FINAL = "final"
+# What the model's turn cost. Emitted per turn so the trace shows where a
+# run's tokens actually went, and totalled onto FINAL. ARCHITECTURE.md §9
+# already treats these traces as a measurement of model quality; this lets
+# them measure price on the same footing, which is what makes two models
+# comparable rather than merely swappable.
+USAGE = "usage"
 
 
 @dataclass

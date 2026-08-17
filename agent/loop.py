@@ -45,6 +45,7 @@ from .events import (
     FINAL,
     RETRY,
     SCREENSHOT,
+    USAGE,
     THOUGHT,
     TOOL_CALL,
     TOOL_RESULT,
@@ -511,6 +512,7 @@ class AgentLoop:
         self.last_messages = messages  # exposed for tests to inspect the transcript
         self.mutation_log: list[str] = []  # ground-truth record, built from tool results only
         self._plain_outcomes: list[str] = []  # the subset already phrased for a human
+        self.token_usage: Dict[str, Any] = {}  # what this run cost, per the provider
         self.mutation_failures = 0  # how many of those did not succeed
         any_tool_executed = False  # BUG-002 guard: blocks a first-move finish
         nudges_used = 0  # BUG-003 guard: budgeted nudges before bare text ends the run
@@ -530,6 +532,7 @@ class AgentLoop:
             except LLMError as e:
                 await self.emitter.emit(ERROR, {"message": str(e)})
                 return f"I couldn't reach the language model: {e}"
+            await self._record_usage(step + 1)
 
             messages.append(_strip_to_openai_shape(assistant_msg))
 
@@ -767,6 +770,34 @@ class AgentLoop:
         if not result.get("ok"):
             self.mutation_failures += 1
 
+    async def _record_usage(self, turn: int) -> None:
+        """Record what the turn just taken cost, if the provider said.
+
+        Read off the client rather than returned by chat(), so a stand-in LLM
+        that reports nothing (every test's FakeLLM, or a provider that omits
+        the block) simply contributes nothing instead of breaking the run.
+
+        Worth having because the shape of this agent's bill is not where
+        people expect: the loop is stateless, so every turn re-sends the
+        system prompt and all prior messages, and the fixed prefix alone
+        measured 4,875 tokens for an employee before the user has said
+        anything. A three-turn task therefore pays for that prefix three
+        times, while the actual leave and calendar data in it is worth about
+        a hundred tokens. None of that was visible anywhere until now.
+        """
+        usage = getattr(self.llm, "last_usage", None)
+        if not usage:
+            return
+        for key in ("prompt", "completion", "total", "reasoning"):
+            if usage.get(key):
+                self.token_usage[key] = self.token_usage.get(key, 0) + usage[key]
+        if usage.get("cost"):
+            self.token_usage["cost"] = round(
+                self.token_usage.get("cost", 0.0) + float(usage["cost"]), 6
+            )
+        self.token_usage["turns"] = turn
+        await self.emitter.emit(USAGE, {"turn": turn, **usage})
+
     def _clean_mutation_result(self) -> Optional[str]:
         """The one verified thing this run did, phrased for the user - or None.
 
@@ -816,7 +847,14 @@ class AgentLoop:
         # The trace keeps the complete record even when the chat text omits
         # it - only the user-facing message is trimmed.
         await self.emitter.emit(
-            FINAL, {"summary": model_text, "verified_actions": list(self.mutation_log), "text": final_text}
+            FINAL,
+            {
+                "summary": model_text,
+                "verified_actions": list(self.mutation_log),
+                "text": final_text,
+                # Run total, so a trace can be costed without replaying it.
+                "usage": dict(self.token_usage),
+            },
         )
         return final_text
 

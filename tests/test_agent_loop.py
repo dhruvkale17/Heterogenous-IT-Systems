@@ -1161,6 +1161,79 @@ async def test_balances_reread_on_the_same_page_reflect_an_out_of_band_change(au
     assert after == before, f"the refund was not seen either: {after} != {before}"
 
 
+class _CostedLLM(FakeLLM):
+    """A FakeLLM that reports token usage, the way a real provider does."""
+
+    def __init__(self, script, per_turn):
+        super().__init__(script)
+        self._per_turn = per_turn
+        self.last_usage = None
+
+    async def chat(self, messages, tools=None):
+        msg = await super().chat(messages, tools)
+        self.last_usage = dict(self._per_turn)
+        return msg
+
+
+@pytest.mark.asyncio
+async def test_token_usage_is_recorded_per_turn_and_totalled(authed_page):
+    """The provider reports what every turn cost and the agent used to throw
+    it away, so a run's price was invisible - reconstructable only by
+    re-measuring the prompt by hand. It now lands in the trace per turn and
+    as a run total on the final event."""
+    events = []
+
+    async def sink(event):
+        events.append(event)
+
+    emitter = EventEmitter("usage-test", SCRATCH / "traces", sink=sink)
+    llm = _CostedLLM(
+        [
+            tool_call("c1", "read_balances", {}),
+            tool_call("c2", "finish", {"summary": "Read them."}),
+        ],
+        {"prompt": 4875, "completion": 1020, "total": 5895, "reasoning": 900},
+    )
+    loop = AgentLoop(
+        page=authed_page,
+        emitter=emitter,
+        ask_user=lambda q: _const("yes"),
+        user_name="Alice Chen",
+        user_role="employee",
+        screenshots_dir=SCRATCH / "shots",
+        ncal_base_url=os.getenv("NEXTCLOUD_URL", "http://localhost:8080"),
+        llm=llm,
+    )
+    await loop.run("what are my balances?")
+
+    usage_events = [e for e in events if e.type == "usage"]
+    assert len(usage_events) == 2, "one usage event per model turn"
+    assert usage_events[0].payload["turn"] == 1
+    assert usage_events[0].payload["reasoning"] == 900
+
+    assert loop.token_usage["total"] == 5895 * 2
+    assert loop.token_usage["reasoning"] == 1800
+    assert loop.token_usage["turns"] == 2
+
+    final = next(e for e in events if e.type == "final")
+    assert final.payload["usage"]["total"] == 11790
+
+
+@pytest.mark.asyncio
+async def test_a_provider_that_reports_no_usage_still_runs(authed_page):
+    """Usage is opt-in: a provider (or a test's stand-in) that reports
+    nothing must contribute nothing rather than break the run."""
+    script = [
+        tool_call("c1", "read_balances", {}),
+        tool_call("c2", "finish", {"summary": "Read them."}),
+    ]
+    loop, _ = make_loop(authed_page, script)  # plain FakeLLM: no last_usage
+    result = await loop.run("what are my balances?")
+
+    assert result == "Read them."
+    assert loop.token_usage == {}
+
+
 @pytest.mark.asyncio
 async def test_impossible_request_is_rejected_before_any_confirmation(authed_page):
     """BUG-013: the user used to be asked to confirm a request that then
