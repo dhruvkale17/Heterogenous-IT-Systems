@@ -12,10 +12,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import uuid
 from pathlib import Path
 from typing import Optional
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -133,14 +135,64 @@ def list_sessions(limit: int = 50):
     return {"sessions": rows[:limit]}
 
 
-@app.get("/api/sessions/{run_id}")
-def get_session(run_id: str):
-    # Resolved against the traces directory rather than joined blindly: the
-    # id arrives from a URL, and a stem with path separators in it must not
-    # be able to reach outside.
+def _trace_path(run_id: str) -> Path:
+    """Resolve a run id to its trace file, refusing anything that escapes.
+
+    The id arrives from a URL, so a stem carrying path separators must not be
+    able to reach outside the traces directory - especially now that one of
+    these endpoints deletes.
+    """
     path = (TRACES_DIR / f"{Path(run_id).name}.jsonl").resolve()
     if not str(path).startswith(str(TRACES_DIR.resolve())) or not path.exists():
         raise HTTPException(status_code=404, detail=f"No such session: {run_id}")
+    return path
+
+
+@app.get("/api/systems")
+async def systems():
+    """Which of the agent's target systems are actually up.
+
+    Reachability, not authentication: a session belongs to one WebSocket
+    connection and can expire mid-run, so a green dot promising "signed in"
+    would go stale the moment it was drawn. "The service is answering" is
+    both honest and the thing that has actually been wrong in practice -
+    twice this week a calendar task failed because Docker had stopped, which
+    this would have shown at a glance.
+    """
+    checks = [
+        ("lms", "Leave Management", f"{API_URL}/api/leave-types"),
+        ("calendar", "Calendar", f"{NEXTCLOUD_URL}/status.php"),
+    ]
+    out = []
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        for key, label, url in checks:
+            try:
+                resp = await client.get(url)
+                # Any HTTP answer means the service is up; 401 on a protected
+                # endpoint still proves it is listening and healthy.
+                out.append({"key": key, "label": label, "ok": True, "detail": f"HTTP {resp.status_code}"})
+            except Exception as exc:
+                out.append({
+                    "key": key, "label": label, "ok": False,
+                    "detail": type(exc).__name__,
+                })
+    return {"systems": out}
+
+
+@app.delete("/api/sessions/{run_id}")
+def delete_session(run_id: str):
+    """Remove one stored run: its trace and any screenshots it captured."""
+    path = _trace_path(run_id)
+    path.unlink()
+    shots = TRACES_DIR / Path(run_id).name
+    if shots.is_dir():
+        shutil.rmtree(shots, ignore_errors=True)
+    return {"deleted": run_id}
+
+
+@app.get("/api/sessions/{run_id}")
+def get_session(run_id: str):
+    path = _trace_path(run_id)
     events = []
     with path.open() as fh:
         for line in fh:
