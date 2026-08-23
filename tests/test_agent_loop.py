@@ -75,17 +75,20 @@ async def authed_page():
         await page.get_by_test_id("login-submit").click()
 
     login_task = asyncio.create_task(simulate_human_login())
-    me = await browser.ensure_authenticated(emitter, API_URL, force=True, timeout_seconds=20)
+    me = await browser.ensure_authenticated(emitter, force=True, timeout_seconds=20)
     await login_task
 
     yield browser.page
     await browser.stop()
 
 
-def make_loop(page, script, ask_user_fn=None, **kw):
+async def make_loop(page, script, ask_user_fn=None, **kw):
     llm = FakeLLM(script)
     emitter = EventEmitter("loop-test", SCRATCH / "traces")
     ask_user_fn = ask_user_fn or (lambda q: _const("yes"))
+    from ncal.browser import NextcloudBrowser
+    ncal = NextcloudBrowser.from_existing_page(page, os.getenv("NEXTCLOUD_URL", "http://localhost:8080"))
+    client = await connect_mcp(page, ncal)
     return AgentLoop(
         page=page,
         emitter=emitter,
@@ -95,6 +98,7 @@ def make_loop(page, script, ask_user_fn=None, **kw):
         screenshots_dir=SCRATCH / "shots",
         ncal_base_url=os.getenv("NEXTCLOUD_URL", "http://localhost:8080"),
         llm=llm,
+        mcp_client=client,
         **kw,
     ), llm
 
@@ -114,7 +118,7 @@ async def test_apply_leave_end_to_end(authed_page):
         }),
         tool_call("c2", "finish", {"summary": f"Applied for WFH on {start}."}),
     ]
-    loop, llm = make_loop(authed_page, script)
+    loop, llm = await make_loop(authed_page, script)
     result = await loop.run("Apply for WFH, remote day")
     assert "WFH" in result
     assert llm.calls == 2
@@ -151,7 +155,7 @@ async def test_cancel_requires_confirmation_and_honours_no(authed_page):
             assert "cancel" in question.lower()
             return "no"
 
-        loop, _ = make_loop(authed_page, script, ask_user_fn=deny)
+        loop, _ = await make_loop(authed_page, script, ask_user_fn=deny)
         await loop.run(f"Cancel request {request_id}")
 
         tool_msgs = [m for m in loop.last_messages if m.get("role") == "tool"]
@@ -173,7 +177,7 @@ async def test_cancel_confirmed_actually_cancels(authed_page):
         tool_call("c1", "cancel_leave", {"request_id": 2}),
         tool_call("c2", "finish", {"summary": "Cancelled."}),
     ]
-    loop, _ = make_loop(authed_page, script, ask_user_fn=lambda q: _const("yes"))
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=lambda q: _const("yes"))
     await loop.run("Cancel request 2")
 
     from agent import browser as browser_tools
@@ -194,7 +198,7 @@ async def test_only_one_tool_call_executed_per_turn(authed_page):
         ],
     }
     script = [multi_call_msg, tool_call("c2", "finish", {"summary": "done"})]
-    loop, _ = make_loop(authed_page, script)
+    loop, _ = await make_loop(authed_page, script)
     await loop.run("do two things at once")
 
     tool_msgs = [m for m in loop.last_messages if m.get("role") == "tool"]
@@ -211,7 +215,7 @@ async def test_invalid_args_trigger_retry_then_give_up(authed_page):
     # apply_leave without required fields, repeated forever - loop must give up.
     bad_call = tool_call("x", "apply_leave", {"leave_type": "ANNUAL"})  # missing start/end
     script = [bad_call] * 10
-    loop, _ = make_loop(authed_page, script, max_retries=2, max_steps=20)
+    loop, _ = await make_loop(authed_page, script, max_retries=2, max_steps=20)
     result = await loop.run("apply for annual leave")
     assert "gave up" in result.lower()
 
@@ -219,7 +223,7 @@ async def test_invalid_args_trigger_retry_then_give_up(authed_page):
 @pytest.mark.asyncio
 async def test_step_budget_is_enforced(authed_page):
     script = [tool_call(f"c{i}", "read_balances", {}) for i in range(50)]
-    loop, _ = make_loop(authed_page, script, max_steps=3)
+    loop, _ = await make_loop(authed_page, script, max_steps=3)
     result = await loop.run("just keep reading balances")
     assert "step budget" in result.lower()
 
@@ -268,7 +272,7 @@ async def test_ledger_corrects_a_false_finish_summary(authed_page):
             tool_call("c3", "ask_user", {"question": f"Do you confirm cancelling Leave Request #{id2}?"}),
             tool_call("c4", "finish", {"summary": false_summary}),  # bug: never retried id2
         ]
-        loop, _ = make_loop(page, script, ask_user_fn=scripted_ask)
+        loop, _ = await make_loop(page, script, ask_user_fn=scripted_ask)
         result = await loop.run(f"cancel {id1} and {id2}")
 
         # The model's own (wrong) claim is still shown...
@@ -305,7 +309,7 @@ async def test_finish_rejected_as_first_action_with_no_prior_tool_call(authed_pa
         tool_call("c2", "read_balances", {}),  # a real tool call satisfies the guard
         tool_call("c3", "finish", {"summary": "Here are your balances."}),
     ]
-    loop, llm = make_loop(authed_page, script)
+    loop, llm = await make_loop(authed_page, script)
     result = await loop.run("cancel my leave")
 
     # The fabricated first attempt must never become the run's actual output.
@@ -322,7 +326,7 @@ async def test_repeated_first_move_finish_gives_up_cleanly(authed_page):
     told to check real state first, the run must still terminate cleanly via
     the existing retry budget rather than loop forever."""
     script = [tool_call(f"c{i}", "finish", {"summary": "Done."}) for i in range(10)]
-    loop, _ = make_loop(authed_page, script, max_retries=2, max_steps=20)
+    loop, _ = await make_loop(authed_page, script, max_retries=2, max_steps=20)
     result = await loop.run("cancel my leave")
     assert "gave up" in result.lower()
 
@@ -341,7 +345,7 @@ async def test_bare_text_reply_is_nudged_before_ending_the_run(authed_page):
         tool_call("c2", "ask_user", {"question": question}),
         tool_call("c3", "finish", {"summary": "Understood, leaving it as is."}),
     ]
-    loop, llm = make_loop(authed_page, script, ask_user_fn=lambda q: _const("no, leave it"))
+    loop, llm = await make_loop(authed_page, script, ask_user_fn=lambda q: _const("no, leave it"))
     result = await loop.run("cancel my June leave")
 
     # The bare question must not have become the final answer by itself.
@@ -361,7 +365,7 @@ async def test_bare_text_ends_the_run_once_the_nudge_budget_is_spent(authed_page
         {"role": "assistant", "content": "First question?", "tool_calls": []},
         {"role": "assistant", "content": "Still no tool call.", "tool_calls": []},
     ]
-    loop, llm = make_loop(authed_page, script, max_retries=1)
+    loop, llm = await make_loop(authed_page, script, max_retries=1)
     result = await loop.run("cancel my leave")
     assert result == "Still no tool call."
     assert llm.calls == 2
@@ -478,7 +482,7 @@ async def test_apply_leave_confirmation_shows_accurate_working_day_preview(authe
         ),
         tool_call("c2", "finish", {"summary": "Applied."}),
     ]
-    loop, _ = make_loop(authed_page, script, ask_user_fn=capturing_ask_user)
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=capturing_ask_user)
     result = await loop.run("apply for WFH over the holidays, covering year-end")
 
     tool_msgs = [m for m in loop.last_messages if m.get("role") == "tool"]
@@ -498,18 +502,39 @@ async def test_apply_leave_confirmation_shows_accurate_working_day_preview(authe
         assert start_str not in q  # no raw ISO leaking into user-facing text
         assert "covering year-end" in q
         assert "Confirm? (yes/no)" in q
+        # One question covers both writes: the leave and the all-day calendar
+        # event that mirrors it. The event is named here, before either
+        # happens, because this yes is the only consent either of them gets.
+        assert 'Leave: covering year-end' in q
 
         # The submission really happened...
         assert apply_result["ok"] is True
         assert apply_result["request_id"]
-        # ...but a single clean success needs no "Verified outcome" footer -
-        # the model's own summary already says it (BUG-008).
-        assert result == "Applied."
+        # ...and a single clean success needs no "Verified outcome" footer -
+        # the model's own summary already says it (BUG-008). "Clean" now
+        # spans both halves: when the calendar half fails the footer MUST
+        # appear, because a filed leave whose day is missing from the
+        # calendar is exactly the discrepancy the footer exists to surface.
+        # Which branch runs depends on whether this machine has a live
+        # Nextcloud session, so the test asserts the rule, not the weather.
+        if apply_result["calendar"]["ok"]:
+            assert result == "Applied."
+        else:
+            assert "Verified outcome" in result
+            assert "NOT created" in result
     finally:
         # This test deliberately submits a real request - clean it up so a
         # rerun on the same fixed holiday dates doesn't collide with itself.
         if apply_result.get("request_id"):
             await browser_tools.cancel_leave(authed_page, apply_result["request_id"])
+        # And the calendar event it now brings with it, for the same reason.
+        if apply_result.get("calendar", {}).get("ok"):
+            try:
+                await loop.ncal.delete_event(
+                    title=apply_result["calendar"]["title"], date=start_str
+                )
+            except Exception:
+                pass
 
 
 @pytest.mark.asyncio
@@ -528,7 +553,7 @@ async def test_apply_leave_denied_confirmation_blocks_submission(authed_page):
         ),
         tool_call("c2", "finish", {"summary": "Done."}),
     ]
-    loop, _ = make_loop(authed_page, script, ask_user_fn=lambda q: _const("no"))
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=lambda q: _const("no"))
     result = await loop.run("apply for WFH, remote day")
 
     assert "did NOT succeed: Application aborted: user did not confirm." in result
@@ -562,7 +587,7 @@ async def test_apply_leave_unclear_reply_surfaces_verbatim_text_not_a_false_no(a
         tool_call("c1", "apply_leave", {"leave_type": "CASUAL", "start": start_str, "end": end_str, "reason": "family matter"}),
         tool_call("c2", "finish", {"summary": "Could not confirm."}),
     ]
-    loop, _ = make_loop(authed_page, script, ask_user_fn=lambda q: _const(user_reply))
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=lambda q: _const(user_reply))
     result = await loop.run("apply for casual leave, family matter")
 
     # The essential BUG-006 guarantee: the user's literal words reach the
@@ -596,7 +621,7 @@ async def test_apply_leave_negative_reply_still_aborts_cleanly(authed_page):
         tool_call("c2", "finish", {"summary": "Done."}),
     ]
     for negative_word in ["no", "nope", "cancel"]:
-        loop, _ = make_loop(authed_page, script, ask_user_fn=lambda q: _const(negative_word))
+        loop, _ = await make_loop(authed_page, script, ask_user_fn=lambda q: _const(negative_word))
         result = await loop.run("apply for casual leave, family matter")
         assert "did NOT succeed: Application aborted: user did not confirm." in result
 
@@ -623,7 +648,7 @@ async def test_cancel_leave_unclear_reply_does_not_cancel(authed_page):
             tool_call("c1", "cancel_leave", {"request_id": request_id}),
             tool_call("c2", "finish", {"summary": "Paused."}),
         ]
-        loop, _ = make_loop(authed_page, script, ask_user_fn=lambda q: _const(user_reply))
+        loop, _ = await make_loop(authed_page, script, ask_user_fn=lambda q: _const(user_reply))
         result = await loop.run(f"cancel request {request_id}")
 
         # Same split as the apply_leave case: the words must reach the model
@@ -665,7 +690,7 @@ async def test_ledger_still_shown_when_several_mutations_happen(authed_page):
         tool_call("c2", "cancel_leave", {"request_id": id2}),
         tool_call("c3", "finish", {"summary": "Both cancelled."}),
     ]
-    loop, _ = make_loop(authed_page, script, ask_user_fn=lambda q: _const("yes"))
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=lambda q: _const("yes"))
     result = await loop.run(f"cancel {id1} and {id2}")
 
     assert "Verified outcome" in result
@@ -692,7 +717,7 @@ async def test_apply_leave_without_a_reason_is_never_confirmed(authed_page):
         tool_call("c1", "apply_leave", {"leave_type": "CASUAL", "start": start, "end": start}),
         tool_call("c2", "finish", {"summary": "Stopped - no reason given."}),
     ]
-    loop, _ = make_loop(authed_page, script, ask_user_fn=record)
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=record)
     await loop.run("apply for casual leave")
 
     # The confirmation gate must not have run at all.
@@ -724,7 +749,7 @@ async def test_blank_reason_counts_as_missing(authed_page):
         ),
         tool_call("c2", "finish", {"summary": "Stopped."}),
     ]
-    loop, _ = make_loop(authed_page, script, ask_user_fn=lambda q: _const("yes"))
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=lambda q: _const("yes"))
     await loop.run("apply for casual leave")
 
     tool_msgs = [m for m in loop.last_messages if m.get("role") == "tool"]
@@ -759,7 +784,7 @@ async def test_model_can_recover_by_asking_then_reapplying(authed_page):
         ),
         tool_call("c4", "finish", {"summary": "Applied."}),
     ]
-    loop, _ = make_loop(authed_page, script, ask_user_fn=answer)
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=answer)
     result = await loop.run("apply for casual leave")
 
     assert len(questions) == 2
@@ -773,7 +798,19 @@ async def test_model_can_recover_by_asking_then_reapplying(authed_page):
     created = [r for r in rows if r["start_date"] == start and r["status"] == "pending"]
     try:
         assert len(created) == 1
-        assert result == "Applied."
+        # An applied leave now also books an all-day calendar event, so a
+        # "clean" run means both halves landed and the ledger footer stays
+        # hidden (BUG-008). When the calendar half fails the footer MUST
+        # appear - a filed leave whose day is missing from the calendar is
+        # the discrepancy it exists to surface. Which branch runs depends on
+        # whether this machine has a live Nextcloud session (a password login
+        # to the LMS does not create one), so assert the rule, not the
+        # weather. See ARCHITECTURE.md §6.5.
+        if "Verified outcome" in result:
+            assert "Calendar event for that leave" in result
+            assert "succeeded" in result
+        else:
+            assert result == "Applied."
     finally:
         for row in created:
             await browser_tools.cancel_leave(authed_page, row["id"])
@@ -808,7 +845,7 @@ async def test_wrong_weekday_is_blocked_before_the_confirmation(authed_page):
     # like a leak that never happened.
     before = {r["id"] for r in await browser_tools.read_leave_requests(authed_page)}
 
-    loop, _ = make_loop(authed_page, script, ask_user_fn=record)
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=record)
     await loop.run("Casual leave, next friday, doctor appointment")
 
     # The confirmation gate must not have run.
@@ -846,7 +883,7 @@ async def test_matching_weekday_reaches_the_confirmation(authed_page):
     ]
     before = {r["id"] for r in await browser_tools.read_leave_requests(authed_page)}
 
-    loop, _ = make_loop(authed_page, script, ask_user_fn=record)
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=record)
     await loop.run("Casual leave, next friday, doctor appointment")
 
     assert len(asked) == 1
@@ -891,7 +928,7 @@ async def test_a_correction_reply_becomes_the_text_the_check_uses(authed_page):
         ),
         tool_call("c3", "finish", {"summary": "Stopped."}),
     ]
-    loop, _ = make_loop(authed_page, script, ask_user_fn=lambda q: _const(next(replies)))
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=lambda q: _const(next(replies)))
     await loop.run("Casual leave next friday, dentist")
 
     tool_msgs = [m for m in loop.last_messages if m.get("role") == "tool"]
@@ -916,7 +953,7 @@ async def test_bare_text_gets_several_nudges_not_just_one(authed_page):
         tool_call("c1", "read_balances", {}),
         tool_call("c2", "finish", {"summary": "Recovered."}),
     ]
-    loop, llm = make_loop(authed_page, script, max_retries=3)
+    loop, llm = await make_loop(authed_page, script, max_retries=3)
     result = await loop.run("tell me about my leave")
 
     # Both bare replies were nudged rather than ending the run, and the model
@@ -941,7 +978,7 @@ async def test_nudges_do_not_consume_the_task_step_budget(authed_page):
         tool_call("c1", "read_balances", {}),
         tool_call("c2", "finish", {"summary": "Done despite the prose."}),
     ]
-    loop, llm = make_loop(authed_page, script, max_steps=3, max_retries=3)
+    loop, llm = await make_loop(authed_page, script, max_steps=3, max_retries=3)
     result = await loop.run("tell me about my leave")
 
     assert result == "Done despite the prose."
@@ -959,7 +996,7 @@ async def test_a_nullish_status_filter_lists_everything_instead_of_nothing(authe
         tool_call("c1", "read_leave_requests", {"status": "None"}),
         tool_call("c2", "finish", {"summary": "Listed."}),
     ]
-    loop, _ = make_loop(authed_page, script)
+    loop, _ = await make_loop(authed_page, script)
     await loop.run("show me my leave")
 
     payload = json.loads(
@@ -977,7 +1014,7 @@ async def test_an_unusable_status_filter_fails_loudly(authed_page):
         tool_call("c1", "read_leave_requests", {"status": "banana"}),
         tool_call("c2", "finish", {"summary": "Could not read."}),
     ]
-    loop, _ = make_loop(authed_page, script)
+    loop, _ = await make_loop(authed_page, script)
     await loop.run("show me my banana leave")
 
     payload = json.loads(
@@ -986,88 +1023,6 @@ async def test_an_unusable_status_filter_fails_loudly(authed_page):
     assert payload["ok"] is False
     assert "not a leave status" in payload["error"]
     assert "do not treat this as an empty list" in payload["error"]
-
-
-@pytest.mark.asyncio
-async def test_leave_can_be_cancelled_by_date_without_an_id(authed_page):
-    """BUG-027: asked to cancel leave on a date, the agent demanded a request
-    id twice. The id is an internal number the user has no reason to know."""
-    from agent import browser as browser_tools
-
-    start = _distinct_weekday(11)
-    created = await browser_tools.apply_leave(authed_page, "WFH", start, start, reason="by date")
-    request_id = created["request_id"]
-    cancelled = False
-    try:
-        questions = []
-
-        async def record(question: str) -> str:
-            questions.append(question)
-            return "yes"
-
-        script = [
-            tool_call("c1", "cancel_leave", {"date": start}),
-            tool_call("c2", "finish", {"summary": "Cancelled."}),
-        ]
-        loop, _ = make_loop(authed_page, script, ask_user_fn=record)
-        await loop.run(f"cancel my leave on {start}")
-
-        payload = json.loads(
-            next(m["content"] for m in loop.last_messages if m.get("role") == "tool")
-        )
-        assert payload["ok"] is True, payload
-        cancelled = True
-
-        # The confirmation must describe the request, not just its number.
-        assert len(questions) == 1
-        assert f"#{request_id}" in questions[0]
-        assert "Work From Home" in questions[0]
-        assert "by date" in questions[0]
-    finally:
-        if not cancelled:
-            await browser_tools.cancel_leave(authed_page, request_id)
-
-
-@pytest.mark.asyncio
-async def test_a_date_matching_no_cancellable_leave_says_what_there_is(authed_page):
-    """The user is told what they actually have, rather than being asked for
-    an id (BUG-014's rule, applied here)."""
-    script = [
-        tool_call("c1", "cancel_leave", {"date": _distinct_weekday(12)}),
-        tool_call("c2", "finish", {"summary": "Nothing to cancel."}),
-    ]
-    questions = []
-
-    async def record(question: str) -> str:
-        questions.append(question)
-        return "yes"
-
-    loop, _ = make_loop(authed_page, script, ask_user_fn=record)
-    await loop.run("cancel my leave that day")
-
-    payload = json.loads(
-        next(m["content"] for m in loop.last_messages if m.get("role") == "tool")
-    )
-    assert payload["ok"] is False
-    assert "No cancellable leave covers" in payload["error"]
-    assert "asking them for a request id" in payload["error"]
-    assert questions == [], "nothing to cancel must not reach a confirmation"
-
-
-@pytest.mark.asyncio
-async def test_cancel_needs_either_an_id_or_a_date(authed_page):
-    script = [
-        tool_call("c1", "cancel_leave", {}),
-        tool_call("c2", "finish", {"summary": "Need more."}),
-    ]
-    loop, _ = make_loop(authed_page, script)
-    await loop.run("cancel something")
-
-    payload = json.loads(
-        next(m["content"] for m in loop.last_messages if m.get("role") == "tool")
-    )
-    assert payload["ok"] is False
-    assert "request_id" in str(payload)
 
 
 @pytest.mark.asyncio
@@ -1194,6 +1149,10 @@ async def test_token_usage_is_recorded_per_turn_and_totalled(authed_page):
         ],
         {"prompt": 4875, "completion": 1020, "total": 5895, "reasoning": 900},
     )
+    from ncal.browser import NextcloudBrowser
+    ncal = NextcloudBrowser.from_existing_page(
+        authed_page, os.getenv("NEXTCLOUD_URL", "http://localhost:8080")
+    )
     loop = AgentLoop(
         page=authed_page,
         emitter=emitter,
@@ -1203,6 +1162,10 @@ async def test_token_usage_is_recorded_per_turn_and_totalled(authed_page):
         screenshots_dir=SCRATCH / "shots",
         ncal_base_url=os.getenv("NEXTCLOUD_URL", "http://localhost:8080"),
         llm=llm,
+        # Without a client no system tool resolves, so read_balances would
+        # fail and the loop would burn its retry budget instead of taking the
+        # two turns this test is counting.
+        mcp_client=await connect_mcp(authed_page, ncal),
     )
     await loop.run("what are my balances?")
 
@@ -1227,7 +1190,7 @@ async def test_a_provider_that_reports_no_usage_still_runs(authed_page):
         tool_call("c1", "read_balances", {}),
         tool_call("c2", "finish", {"summary": "Read them."}),
     ]
-    loop, _ = make_loop(authed_page, script)  # plain FakeLLM: no last_usage
+    loop, _ = await make_loop(authed_page, script)  # plain FakeLLM: no last_usage
     result = await loop.run("what are my balances?")
 
     assert result == "Read them."
@@ -1275,7 +1238,7 @@ async def test_impossible_request_is_rejected_before_any_confirmation(authed_pag
     before = {r["id"] for r in await browser_tools.read_leave_requests(authed_page)}
 
     try:
-        loop, _ = make_loop(authed_page, script, ask_user_fn=record)
+        loop, _ = await make_loop(authed_page, script, ask_user_fn=record)
         await loop.run("apply for annual leave, vacation")
 
         # Exactly one thing was put to the user, and it is the explanation -
@@ -1344,7 +1307,7 @@ async def test_every_overlapping_request_is_named_not_just_the_first(authed_page
         tool_call("c2", "finish", {"summary": "Could not apply."}),
     ]
     try:
-        loop, _ = make_loop(authed_page, script, ask_user_fn=record)
+        loop, _ = await make_loop(authed_page, script, ask_user_fn=record)
         await loop.run("apply for annual leave, vacation")
 
         assert len(asked) == 1
@@ -1431,7 +1394,7 @@ async def test_an_invented_reason_never_reaches_the_user(authed_page):
     ]
     before = {r["id"] for r in await browser_tools.read_leave_requests(authed_page)}
 
-    loop, _ = make_loop(authed_page, script, ask_user_fn=record)
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=record)
     await loop.run("apply for annual leave on that day")
 
     assert asked == []  # no confirmation for a reason the user never gave
@@ -1474,7 +1437,7 @@ async def test_a_reason_the_user_actually_gave_is_accepted(authed_page):
     ]
     before = {r["id"] for r in await browser_tools.read_leave_requests(authed_page)}
 
-    loop, _ = make_loop(authed_page, script, ask_user_fn=record)
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=record)
     await loop.run("apply annual leave, I have a doctor appointment")
 
     assert len(asked) == 1
@@ -1519,7 +1482,7 @@ async def test_asking_the_user_for_a_reason_grounds_the_retry(authed_page):
     ]
     before = {r["id"] for r in await browser_tools.read_leave_requests(authed_page)}
 
-    loop, _ = make_loop(authed_page, script, ask_user_fn=answer)
+    loop, _ = await make_loop(authed_page, script, ask_user_fn=answer)
     await loop.run("apply for annual leave")
 
     assert len(questions) == 2
@@ -1534,3 +1497,26 @@ async def test_asking_the_user_for_a_reason_grounds_the_retry(authed_page):
     finally:
         for row in created:
             await browser_tools.cancel_leave(authed_page, row["id"])
+
+
+# --- MCP wiring for tests -------------------------------------------------
+#
+# The agent reaches every system tool over MCP, so a loop under test needs a
+# connected client or nothing will execute. These build the real browser-backed
+# servers over the same authenticated page the fixture opened, which means the
+# tests exercise the actual runtime path (client -> protocol -> server ->
+# adapter) rather than a mock of it.
+#
+# The calendar server binds to the NextcloudBrowser *instance*, so a test that
+# replaces `loop.ncal.create_event` still has its stand-in called - the lookup
+# happens per invocation, inside the server.
+
+async def connect_mcp(page, ncal):
+    from agent.mcp_client import McpToolClient
+    from lms.mcp_browser_server import build_server as build_lms_server
+    from ncal.mcp_server import build_server as build_calendar_server
+
+    client = McpToolClient()
+    await client.connect_in_process("leave-management", build_lms_server(page))
+    await client.connect_in_process("nextcloud-calendar", build_calendar_server(ncal))
+    return client

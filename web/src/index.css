@@ -143,6 +143,21 @@ label {
   font-size: 14px;
 }
 
+.user-identity {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+
+.user-meta {
+  color: #777;
+  font-size: 11px;
+}
+
+.user-role {
+  text-transform: capitalize;
+}
+
 .content {
   padding: 24px;
   max-width: 960px;

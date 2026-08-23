@@ -21,7 +21,6 @@ from agent.events import EventEmitter
 from agent import browser as browser_tools
 
 WEB_URL = os.getenv("LMS_WEB_URL", "http://localhost:5173")
-API_URL = os.getenv("LMS_API_URL", "http://localhost:8010")
 SCRATCH = Path(__file__).parent / "_scratch"
 
 
@@ -44,7 +43,7 @@ async def authed_browser():
         await page.get_by_test_id("login-submit").click()
 
     login_task = asyncio.create_task(simulate_human_login())
-    me = await browser.ensure_authenticated(emitter, API_URL, force=True, timeout_seconds=20)
+    me = await browser.ensure_authenticated(emitter, force=True, timeout_seconds=20)
     await login_task
 
     assert me["email"] == "alice@corp.com"

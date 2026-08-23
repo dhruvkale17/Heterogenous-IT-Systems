@@ -48,6 +48,13 @@ export interface ApiErrorDetail {
   code: string;
   field: string;
   message: string;
+  context?: Record<string, unknown>;
+}
+
+export interface LeaveValidationOut {
+  ok: boolean;
+  errors: ApiErrorDetail[];
+  days: number;
 }
 
 export class ApiError extends Error {

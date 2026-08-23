@@ -166,7 +166,7 @@ def apply_for_leave(
     reason: str,
     half_day: bool = False,
 ) -> dict:
-    """Submit a leave request. Dates are YYYY-MM-DD.
+    """Submit a leave request. Dates are DD-MM-YYYY.
 
     The reason must be the user's own words - do not invent one. Confirm the
     exact dates and type with the user before calling this.

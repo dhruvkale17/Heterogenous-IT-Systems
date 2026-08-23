@@ -16,6 +16,7 @@ values up, never compute them.
 from __future__ import annotations
 
 from datetime import date, timedelta
+from typing import Any, Dict, Optional
 
 SYSTEM_PROMPT_TEMPLATE = """You are a browser-operating assistant for a Leave Management System. \
 You act on behalf of the signed-in user, {user_name} ({user_role}), by calling tools that click \
@@ -29,9 +30,8 @@ Rules you must follow:
 2. Never invent a date. Use the anchor dates above, or ask the user if a date is unclear.
 3. Never invent a leave type, request id, or balance number. Read them with a tool first.
 4. If a request is ambiguous (e.g. "cancel my vacation" and more than one match exists), call \
-ask_user to clarify instead of guessing. But never ask the user for a request id: they identify \
-their leave by date, and cancel_leave takes a date directly. Look ids up yourself with \
-read_leave_requests, or just pass the date.
+ask_user to clarify instead of guessing. Never guess a request id: call read_leave_requests, \
+identify the exact request from the MCP result, then pass that id to cancel_leave.
 5. Leave types are exactly one of: ANNUAL, SICK, CASUAL, UNPAID, WFH.
 6. When a tool result has "ok": false, read the error message and either correct your approach \
 or call ask_user / finish to explain the problem to the user - do not repeat the same failing \
@@ -64,28 +64,26 @@ carefully. If they supply information you were missing (like a reason or a date 
 call the same tool again with that information included so the confirmation is asked correctly \
 this time. If their words are still unclear, call ask_user for a plain yes or no. Never treat an \
 unclear confirmation reply as if the user said no.
-10. You can also read and create events on the user's calendar with list_events and create_event - \
-this has nothing to do with leave management, it is a separate calendar. create_event needs a \
-title, a date (YYYY-MM-DD), a start_time and an end_time (HH:MM, 24-hour) before you call it; all \
-four are mandatory. If anything is missing, call ask_user first. The title (and description, if \
-given) must be the USER'S OWN WORDS - never invent one, the same rule as a leave reason. This is \
-destructive: once every field is known the orchestrator asks the human to confirm the exact \
-title/date/time before creating it, so you do not need to ask_user for that confirmation yourself.
-11. If the user asks you to BLOCK, HOLD or RESERVE days on their calendar, call block_calendar with \
-the date range - not create_event, and not one call per day. If they mention being on leave for \
-those days, that is CONTEXT explaining why they want the block; it is NOT an instruction to apply \
-for leave. Never call apply_leave just because leave was mentioned while the user was asking you to \
-do something else. block_calendar checks the leave record itself: if it comes back saying no leave \
-covers those dates, tell the user exactly that, say you will block the calendar once the leave is \
-applied, and ask whether they want you to apply for it now. Only if they say yes, call apply_leave, \
-and then call block_calendar again afterwards.
-12. To remove a calendar event, call list_events first and copy the title EXACTLY as it comes back, \
+10. You can also read and create events on the user's calendar with list_events and create_event. \
+create_event needs a title, a date (YYYY-MM-DD), a start_time and an end_time (HH:MM, 24-hour) \
+before you call it; all four are mandatory. For an event that takes the whole day, pass \
+all_day=true and leave start_time and end_time out entirely - sending both is rejected. Use \
+end_date=YYYY-MM-DD to span several days. If anything is missing, call ask_user first. The title \
+(and description, if given) must be the USER'S OWN WORDS - never invent one, the same rule as a \
+leave reason. This is destructive: once every field is known the orchestrator asks the human to \
+confirm the exact title/date/time before creating it, so you do not need to ask_user for that \
+confirmation yourself.
+10a. Approved leave is put on the calendar FOR you. When apply_leave succeeds, the orchestrator \
+has already created an all-day event titled "Leave: <the user's reason>" covering those dates, and \
+the confirmation the user said yes to told them so. Never call create_event yourself to add a \
+leave to the calendar - that would put a second, duplicate event on it. Read the apply_leave \
+result: it tells you whether the calendar event was created, and if it was not (usually because \
+the user is not signed in to Nextcloud) say exactly that - the leave is still filed either way.
+11. To remove a calendar event, call list_events first and copy the title EXACTLY as it comes back, \
 then call delete_event with that title and its date. Never delete based on a title you remembered or \
 the user's rough wording - if what they said does not match a title exactly, call ask_user and check \
 which event they mean. Deleting the wrong event cannot be undone.
-13. To RESCHEDULE an event, call move_event - never delete_event followed by create_event. Moving is \
-one action to the user and must cost them one confirmation, not two. The time carries over on its own.
-14. Any date works, however far ahead. To look at a specific day - next month, five months out, next \
+12. Any date works, however far ahead. To look at a specific day - next month, five months out, next \
 year - call list_events with date=YYYY-MM-DD. Do not cycle through today/tomorrow/this_week hoping a \
 distant date appears in one of them; it will not, and each attempt costs a step.
 {role_rules}"""
@@ -220,143 +218,32 @@ def build_system_prompt(today: date, user_name: str, user_role: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# OpenAI-style function-calling schemas: nine tools for everyone, plus three
-# more that only a manager is ever shown (see schemas_for_role).
-#
-# Kept deliberately small and enum-constrained: a 7B model stays reliable
-# when its choices are narrow. Anything a schema cannot catch (a nonsense
-# date, say) is caught by the LMS's own validation and comes back as a
-# plain-language error the model can react to.
+# OpenAI-style schemas for the agent's own non-system utilities. LMS and
+# calendar schemas are discovered from MCP and are never declared here.
 # ---------------------------------------------------------------------------
 
 LEAVE_TYPE_ENUM = ["ANNUAL", "SICK", "CASUAL", "UNPAID", "WFH"]
 PAGE_ENUM = ["dashboard", "apply_leave", "my_leaves", "approvals"]
 
-TOOL_SCHEMAS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "goto_page",
-            "description": "Navigate to a page in the leave management app.",
-            "parameters": {
-                "type": "object",
-                "properties": {"target": {"type": "string", "enum": PAGE_ENUM}},
-                "required": ["target"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_balances",
-            "description": "Read the signed-in user's leave balances (allocated/used/pending/available per leave type).",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_leave_requests",
-            "description": "Read the signed-in user's leave requests, optionally filtered by status.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "status": {
-                        "type": ["string", "null"],
-                        # null included: some models pass explicit null for an
-                        # unset optional field instead of omitting the key, and
-                        # enum is checked against the value regardless of type -
-                        # a null not listed here fails validation even though
-                        # ["string", "null"] above allows it (confirmed live:
-                        # Groq's llama-3.1-8b-instant does exactly this).
-                        "enum": ["pending", "approved", "rejected", "cancelled", None],
-                        "description": "Optional filter. Omit to list all requests.",
-                    }
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_holidays",
-            "description": "Read the public holiday calendar for the current year.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "apply_leave",
-            "description": (
-                "Submit a new leave request through the real application form. leave_type, "
-                "start, end AND reason must all be known before you call this - the call is "
-                "rejected outright if any of them is missing, so use ask_user to get them "
-                "from the user first. Never invent a reason. This is destructive: once the "
-                "request is complete the orchestrator asks the human to confirm the exact "
-                "type/dates/reason before submitting, so you do not need to ask_user for that "
-                "confirmation yourself - the system handles it."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "leave_type": {"type": "string", "enum": LEAVE_TYPE_ENUM},
-                    "start": {"type": "string", "description": "YYYY-MM-DD"},
-                    "end": {"type": "string", "description": "YYYY-MM-DD"},
-                    # ["x", "null"] on these two, not required, even though the
-                    # loop's own gate (_missing_apply_fields) treats them as
-                    # effectively mandatory: some models pass an explicit null
-                    # for a field they have nothing to put in yet, and Groq's
-                    # llama-3.1-8b-instant rejects that outright against a
-                    # bare "string"/"boolean" type (confirmed live, on this
-                    # same pattern elsewhere in this schema).
-                    "half_day": {
-                        "type": ["boolean", "null"],
-                        "description": "Only valid for a single-day request.",
-                    },
-                    "reason": {
-                        "type": ["string", "null"],
-                        "description": (
-                            "Always required. Must come from the user - ask_user for it rather "
-                            "than inventing or guessing one."
-                        ),
-                    },
-                },
-                "required": ["leave_type", "start", "end"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "cancel_leave",
-            "description": (
-                "Cancel an existing leave request, identified EITHER by request_id OR by the "
-                "date it falls on - pass whichever you have. If the user names a date rather "
-                "than an id, pass date and the request is looked up for you; never ask them "
-                "for an id, they have no reason to know it. If the date matches more than one "
-                "request the call comes back listing them so you can ask which. This is "
-                "destructive: the orchestrator always asks the human to confirm the specific "
-                "request first, so do not ask_user for that confirmation yourself."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "request_id": {
-                        "type": ["integer", "null"],
-                        "description": "The request's id, if you know it from a read.",
-                    },
-                    "date": {
-                        "type": ["string", "null"],
-                        "description": (
-                            "YYYY-MM-DD - any day the leave covers. Use this when the user "
-                            "identified their leave by date instead of by id."
-                        ),
-                    },
-                },
-            },
-        },
-    },
+# ---------------------------------------------------------------------------
+# AGENT-LOCAL tool schemas.
+#
+# These are the ONLY tools whose schemas live here. Everything that touches an
+# external system is now discovered from a connected MCP server at start-up
+# (see agent/mcp_client.py) and converted to an OpenAI schema from what the
+# server actually advertises - so a tool cannot be offered to the model unless
+# some server really implements it, and a schema cannot drift from its
+# implementation because there is only one copy.
+#
+# A tool belongs here only if it is genuinely the agent's own:
+#   ask_user / finish  - conversation control; there is no external system
+#                        behind them and no MCP server could answer them.
+#   screenshot         - an agent observability artifact, written into this
+#                        run's trace directory rather than a capability of the
+#                        LMS or the calendar.
+# ---------------------------------------------------------------------------
+
+AGENT_LOCAL_TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
@@ -389,267 +276,127 @@ TOOL_SCHEMAS = [
             },
         },
     },
-    # --- calendar - unrelated to leave management, available to everyone --
-    {
-        "type": "function",
-        "function": {
-            "name": "list_events",
-            "description": (
-                "Read the user's calendar. Give EITHER a preset range, OR date for one "
-                "specific day, OR start and end for a span - any date works, however far "
-                "ahead, so use date=YYYY-MM-DD for something months away rather than "
-                "hunting through presets. Each call drives a real browser page load, so "
-                "pick the right one and call it ONCE; if you already read a day this turn, "
-                "use what it returned. Every event comes back with the date it is on."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "range": {
-                        "type": ["string", "null"],
-                        "enum": [
-                            "today", "tomorrow", "this_week", "next_week", "this_month", None,
-                        ],
-                        "description": "Preset. Defaults to today when nothing else is given.",
-                    },
-                    "date": {
-                        "type": ["string", "null"],
-                        "description": (
-                            "YYYY-MM-DD - one specific day, at any distance in the future."
-                        ),
-                    },
-                    "start": {
-                        "type": ["string", "null"],
-                        "description": "YYYY-MM-DD, first day of a span (use with end).",
-                    },
-                    "end": {
-                        "type": ["string", "null"],
-                        "description": "YYYY-MM-DD, last day of a span (max 62 days).",
-                    },
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "create_event",
-            "description": (
-                "Create a new calendar event through the real Calendar app. title, date, "
-                "start_time AND end_time must all be known before you call this - the call is "
-                "rejected outright if any of them is missing, so use ask_user to get them from "
-                "the user first. Never invent a title or description. This is destructive: once "
-                "the event is complete the orchestrator asks the human to confirm the exact "
-                "title/date/time before creating it, so you do not need to ask_user for that "
-                "confirmation yourself - the system handles it."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "Must be the user's own words - never invent one.",
-                    },
-                    "date": {"type": "string", "description": "YYYY-MM-DD"},
-                    "start_time": {"type": "string", "description": "HH:MM, 24-hour"},
-                    "end_time": {"type": "string", "description": "HH:MM, 24-hour"},
-                    "description": {
-                        "type": ["string", "null"],
-                        "description": "Optional. If given, must be the user's own words.",
-                    },
-                },
-                "required": ["title", "date", "start_time", "end_time"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "move_event",
-            "description": (
-                "Move an existing event to a different day. ALWAYS use this to reschedule - "
-                "never delete_event followed by create_event, which asks the user to approve "
-                "two frightening-sounding steps for one intention and can destroy the event "
-                "if they approve the first and decline the second. This asks for ONE "
-                "confirmation naming both dates. The time is carried over automatically; "
-                "pass start_time/end_time only if the user is changing it too. Works for any "
-                "date, however far ahead."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "Exact title, as returned by list_events.",
-                    },
-                    "from_date": {"type": "string", "description": "YYYY-MM-DD it is on now"},
-                    "to_date": {"type": "string", "description": "YYYY-MM-DD to move it to"},
-                    "start_time": {
-                        "type": ["string", "null"],
-                        "description": "HH:MM 24-hour. Omit to keep the existing time.",
-                    },
-                    "end_time": {
-                        "type": ["string", "null"],
-                        "description": "HH:MM 24-hour, must be after start_time.",
-                    },
-                },
-                "required": ["title", "from_date", "to_date"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "delete_event",
-            "description": (
-                "Permanently delete one calendar event. The title must match the event "
-                "EXACTLY as list_events returned it - call list_events first and copy the "
-                "title from there, never from memory or from what the user approximated, "
-                "because deleting the wrong event cannot be undone. This is destructive: "
-                "the orchestrator asks the human to confirm the exact event before it "
-                "happens, so do not ask_user for that confirmation yourself."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "Exact title, as returned by list_events.",
-                    },
-                    "date": {"type": "string", "description": "YYYY-MM-DD the event is on"},
-                },
-                "required": ["title", "date"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "block_calendar",
-            "description": (
-                "Block out a range of days on the user's calendar as one multi-day event - "
-                "use this, NOT create_event, when the user asks to block/hold/reserve days "
-                "rather than schedule a specific meeting. It takes no title: the title is "
-                "fixed, so there is nothing for you to supply or invent. This tool does NOT "
-                "apply for leave and never will. It checks whether leave already covers the "
-                "range and refuses if not, telling you which dates are uncovered - at that "
-                "point you must ask the user whether they want to apply, never decide for "
-                "them. Destructive: the orchestrator asks the human to confirm the exact "
-                "range before creating anything."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "start": {"type": "string", "description": "YYYY-MM-DD, first day to block"},
-                    "end": {
-                        "type": "string",
-                        "description": "YYYY-MM-DD, last day to block (same as start for one day)",
-                    },
-                },
-                "required": ["start", "end"],
-            },
-        },
-    },
-    # --- manager only, from here down -------------------------------------
-    #
-    # Deliberately two verbs rather than one decide_leave(approve: bool): the
-    # tool name then carries the intent, and a flipped boolean is the single
-    # worst mistake this system can make - it lands on a third party's record
-    # and balance. Both route into the same gated handler, so nothing is
-    # duplicated but the choice the model makes is unambiguous.
-    {
-        "type": "function",
-        "function": {
-            "name": "read_pending_approvals",
-            "description": (
-                "Manager only. Read the leave requests submitted by your reports that "
-                "are waiting for your decision. Call this before approving or rejecting "
-                "anything - it is the only trustworthy source of request ids."
-            ),
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "approve_leave",
-            "description": (
-                "Manager only. Approve one of your reports' pending leave requests. Get "
-                "the request_id from read_pending_approvals first - never guess it. This "
-                "changes another person's leave record and balance, so the orchestrator "
-                "asks the human to confirm the exact request before it happens; do not "
-                "ask_user for that confirmation yourself."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "request_id": {"type": "integer"},
-                    "note": {
-                        "type": ["string", "null"],
-                        "description": (
-                            "Optional note for the employee. If given it must be the "
-                            "manager's own words - never invent one."
-                        ),
-                    },
-                },
-                "required": ["request_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "reject_leave",
-            "description": (
-                "Manager only. Reject one of your reports' pending leave requests. Get the "
-                "request_id from read_pending_approvals first - never guess it. A note is "
-                "REQUIRED and must be the manager's own words explaining the decision - it "
-                "goes onto the employee's record, so ask_user for it rather than writing "
-                "one yourself. The orchestrator asks the human to confirm before it happens."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "request_id": {"type": "integer"},
-                    "note": {
-                        "type": "string",
-                        "description": (
-                            "Required. The manager's own words explaining the rejection."
-                        ),
-                    },
-                },
-                "required": ["request_id", "note"],
-            },
-        },
-    },
 ]
 
 MANAGER_TOOL_NAMES = {"read_pending_approvals", "approve_leave", "reject_leave"}
 
-# Every tool the loop knows how to validate and dispatch, regardless of who is
-# signed in. `_validate_call` checks argument shape against this full set; the
-# separate question of whether this *user* may call it is answered in code, by
-# the loop's dispatch gate. Filtering the schema list is a hint to the model,
-# not enforcement.
-TOOL_NAMES = {t["function"]["name"] for t in TOOL_SCHEMAS}
+AGENT_LOCAL_TOOL_NAMES = {t["function"]["name"] for t in AGENT_LOCAL_TOOL_SCHEMAS}
 
-
-def schemas_for_role(user_role: str) -> list:
+def schemas_for_role(user_role: str, discovered: Optional[list] = None) -> list:
     """The tool schemas actually sent to the model for this user.
+
+    `discovered` is the MCP-backed set, converted from what the connected
+    servers advertised at start-up; the agent-local schemas above are appended.
+    Passing nothing yields only the agent-local tools, which is what a caller
+    without a live MCP client should see rather than a stale hard-coded list.
 
     An employee is never shown the manager tools. They would fail anyway - the
     Approvals nav link is not rendered for them and the API answers 403 - but a
     small model handed a tool it cannot use will try it, burn steps on the
     failure, and often report the failure to the user as if it were their
-    problem.
+    problem. This is a hint to the model; the loop refuses them in code too.
     """
+    merged = {t["function"]["name"]: t for t in (discovered or [])}
+    merged.update({t["function"]["name"]: t for t in AGENT_LOCAL_TOOL_SCHEMAS})
+    schemas = list(merged.values())
     if is_manager(user_role):
-        return TOOL_SCHEMAS
-    return [t for t in TOOL_SCHEMAS if t["function"]["name"] not in MANAGER_TOOL_NAMES]
+        return schemas
+    return [t for t in schemas if t["function"]["name"] not in MANAGER_TOOL_NAMES]
 
 
-def required_args(tool_name: str) -> list:
-    for t in TOOL_SCHEMAS:
+def required_args(tool_name: str, schemas: Optional[list] = None) -> list:
+    """Required argument names for a tool, from the live schema set.
+
+    Falls back to the agent-local schemas so validation still works for
+    ask_user/finish/screenshot without a client attached.
+    """
+    for t in (schemas if schemas is not None else AGENT_LOCAL_TOOL_SCHEMAS):
         if t["function"]["name"] == tool_name:
             return t["function"]["parameters"].get("required", [])
     return []
+
+
+# Strings a small model emits when it means a boolean. Python's own repr
+# ("True"/"False") is in here because that is what local models actually
+# produce - nemotron sent half_day="False" live (BUG-036) - alongside the
+# JSON spelling and the yes/no and 1/0 forms.
+_TRUE_STRINGS = {"true", "yes", "y", "1"}
+_FALSE_STRINGS = {"false", "no", "n", "0"}
+
+
+def _declared_types(spec: Any) -> set:
+    """Every JSON-Schema type a property may take, across the three shapes
+    this codebase sees: a bare `"type": "boolean"`, the type-list form
+    `"type": ["integer", "null"]` used by the agent-local schemas, and the
+    `anyOf` form pydantic generates for the MCP-discovered ones.
+    """
+    if not isinstance(spec, dict):
+        return set()
+    found = set()
+    declared = spec.get("type")
+    if isinstance(declared, str):
+        found.add(declared)
+    elif isinstance(declared, list):
+        found.update(t for t in declared if isinstance(t, str))
+    for branch in spec.get("anyOf") or []:
+        found |= _declared_types(branch)
+    return found
+
+
+def coerce_args(
+    tool_name: str, args: Optional[Dict[str, Any]], schemas: Optional[list] = None
+) -> Optional[Dict[str, Any]]:
+    """Bring the model's arguments to the types the tool declares.
+
+    BUG-036: the model is free to send `"False"` where a boolean is declared,
+    and it does. Downstream that string is *truthy*, so `half_day` read as a
+    half-day in every agent-side gate - including the sentence the human is
+    asked to approve - while the MCP boundary's own pydantic validation
+    quietly coerced the same argument to `False` before submitting it. The
+    confirmation and the request stopped describing the same thing, which is
+    the one property this agent's gates exist to guarantee.
+
+    Coercing once here, against the live schema, is what keeps them equal:
+    every gate and the server then read the identical value. It also settles
+    the same hazard for numbers - `request_id` is matched with `==` against
+    ids read from the system, and `"3" == 3` is False.
+
+    Anything not confidently convertible is left exactly as it came, so a
+    genuinely malformed argument still reaches `_validate_call` and the model
+    as itself rather than as a silently invented value.
+    """
+    if not isinstance(args, dict):
+        return args
+
+    properties = {}
+    for t in (schemas if schemas is not None else AGENT_LOCAL_TOOL_SCHEMAS):
+        if t["function"]["name"] == tool_name:
+            properties = t["function"]["parameters"].get("properties") or {}
+            break
+
+    out = dict(args)
+    for key, value in args.items():
+        # Only strings are ever repaired. A real bool, int or float arrived as
+        # the type it should be and is left untouched - which also keeps this
+        # from rewriting a genuine `True` to 1 on a field declaring both
+        # (bool being a subclass of int in Python).
+        if not isinstance(value, str):
+            continue
+        types = _declared_types(properties.get(key))
+        text = value.strip()
+        if "boolean" in types:
+            if text.lower() in _TRUE_STRINGS:
+                out[key] = True
+            elif text.lower() in _FALSE_STRINGS:
+                out[key] = False
+        elif "integer" in types:
+            try:
+                out[key] = int(text)
+            except ValueError:
+                pass
+        elif "number" in types:
+            try:
+                out[key] = float(text)
+            except ValueError:
+                pass
+    return out

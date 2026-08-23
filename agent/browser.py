@@ -10,6 +10,7 @@ straight past this step.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -17,6 +18,11 @@ from typing import Any, Dict, List, Optional
 from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
 
 from .events import AUTH_OK, AWAITING_AUTH, EventEmitter
+
+# Where the LMS lives. Read from configuration, not from the page - see
+# `_lms_origin` for why that distinction is load-bearing. Same env var
+# `agent/server.py` builds AgentBrowser from, so the two cannot disagree.
+LMS_WEB_URL = os.getenv("LMS_WEB_URL", "http://localhost:5173").rstrip("/")
 
 
 class AuthTimeoutError(Exception):
@@ -49,32 +55,29 @@ class AgentBrowser:
         if self._playwright:
             await self._playwright.stop()
 
-    async def _is_session_valid(self) -> bool:
-        """Ask the API directly rather than guessing from the DOM."""
-        try:
-            resp = await self.page.request.get(f"{self.web_base_url.replace('5173', '8010')}/api/auth/me")
-            return resp.ok
-        except Exception:
-            return False
-
     async def ensure_authenticated(
         self,
         emitter: EventEmitter,
-        api_base_url: str,
         force: bool = False,
         timeout_seconds: int = 180,
     ) -> dict:
         """Get a logged-in session, prompting the human if needed.
 
         Returns the authenticated user's info ({email, full_name, role}).
+
+        Authentication is detected only from the rendered application shell.
+        The SPA may call its own backend while loading, exactly as it does for
+        a human, but the automation never probes an identity endpoint itself.
         """
         if force and self.storage_state_path.exists():
             self.storage_state_path.unlink()
+        if force:
+            await self.context.clear_cookies()
 
         if not force and self.storage_state_path.exists():
             await self.context.add_cookies(_cookies_from_storage_state(self.storage_state_path))
             await self.page.goto(f"{self.web_base_url}/dashboard")
-            me = await self._fetch_me(api_base_url)
+            me = await self._read_signed_in_user(timeout_ms=8_000)
             if me is not None:
                 return me
             # Saved cookie no longer works - fall through to a fresh login.
@@ -91,7 +94,7 @@ class AgentBrowser:
         deadline = time.monotonic() + timeout_seconds
         poll_interval = 0.5
         while time.monotonic() < deadline:
-            me = await self._fetch_me(api_base_url)
+            me = await self._read_signed_in_user(timeout_ms=250)
             if me is not None:
                 storage = await self.context.storage_state()
                 self.storage_state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,14 +112,25 @@ class AgentBrowser:
             f"No successful sign-in detected within {timeout_seconds}s. Aborting this run."
         )
 
-    async def _fetch_me(self, api_base_url: str) -> Optional[dict]:
+    async def _read_signed_in_user(self, timeout_ms: int) -> Optional[dict]:
+        """Read the signed-in identity from visible text in the app header."""
+        name = self.page.get_by_test_id(NAV_USER_NAME)
         try:
-            resp = await self.page.request.get(f"{api_base_url}/api/auth/me")
-            if resp.ok:
-                return await resp.json()
+            await name.wait_for(state="visible", timeout=timeout_ms)
         except Exception:
-            pass
-        return None
+            return None
+
+        email = self.page.get_by_test_id(NAV_USER_EMAIL)
+        role = self.page.get_by_test_id(NAV_USER_ROLE)
+        try:
+            values = {
+                "full_name": (await name.inner_text()).strip(),
+                "email": (await email.inner_text()).strip(),
+                "role": (await role.inner_text()).strip().lower(),
+            }
+        except Exception:
+            return None
+        return values if all(values.values()) else None
 
 
 def _cookies_from_storage_state(path: Path) -> list:
@@ -147,12 +161,18 @@ NAV_MYLEAVES = "nav-myleaves"
 NAV_APPROVALS = "nav-approvals"
 NAV_LOGOUT = "nav-logout"
 NAV_USER_NAME = "nav-user-name"
+NAV_USER_EMAIL = "nav-user-email"
+NAV_USER_ROLE = "nav-user-role"
 
 APPLY_TYPE = "apply-type"
 APPLY_START = "apply-start"
 APPLY_END = "apply-end"
 APPLY_HALFDAY = "apply-halfday"
 APPLY_REASON = "apply-reason"
+APPLY_VALIDATE = "apply-validate"
+APPLY_VALIDATION_RESULT = "apply-validation-result"
+APPLY_VALIDATION_DAYS = "apply-validation-days"
+APPLY_VALIDATION_ERROR = "apply-validation-error"
 APPLY_SUBMIT = "apply-submit"
 APPLY_ERROR = "apply-error"
 APPLY_SUCCESS = "apply-success"
@@ -241,7 +261,7 @@ async def goto_page(page: Page, target: str) -> Dict[str, Any]:
     if await link.count() > 0:
         await link.click()
     else:
-        await page.goto(f"{_origin(page)}{PAGE_PATHS[target]}")
+        await page.goto(f"{_lms_origin(page)}{PAGE_PATHS[target]}")
     await page.wait_for_url(f"**{PAGE_PATHS[target]}", timeout=10_000)
     # wait_for_url only confirms the client-side route changed, not that the
     # page's own data fetch (e.g. GET /api/leaves) has finished - every
@@ -323,12 +343,64 @@ async def read_leave_requests(page: Page, status: Optional[str] = None) -> List[
 
 
 async def read_holidays(page: Page) -> List[Dict[str, str]]:
-    # Holidays aren't surfaced in the SPA UI in this prototype; read via the
-    # already-authenticated API session instead of adding a page nobody asked for.
-    resp = await page.request.get(f"{_api_origin(page)}/api/holidays")
-    if not resp.ok:
-        raise ToolError(f"Could not read holidays (HTTP {resp.status}).")
-    return await resp.json()
+    """Read the holiday table rendered on the dashboard."""
+    await _ensure_on(page, "dashboard", fresh=True)
+    table = page.get_by_test_id(HOLIDAY_LIST)
+    try:
+        await table.wait_for(state="visible", timeout=8_000)
+    except Exception:
+        raise ToolError("The public-holiday table did not render on the dashboard.")
+
+    rows = table.locator("tbody tr[data-testid^='holiday-row-']")
+    loaded = table.locator(
+        "tbody tr[data-testid^='holiday-row-'], tbody tr[data-testid='holiday-empty']"
+    ).first
+    try:
+        await loaded.wait_for(state="visible", timeout=8_000)
+    except Exception:
+        raise ToolError("The public-holiday table stayed in its loading state.")
+    await _settle_rows(page, "[data-testid^='holiday-row-']")
+    holidays = []
+    for index in range(await rows.count()):
+        cells = rows.nth(index).locator("td")
+        if await cells.count() < 2:
+            continue
+        holidays.append(
+            {
+                "day": (await cells.nth(0).inner_text()).strip(),
+                "name": (await cells.nth(1).inner_text()).strip(),
+            }
+        )
+    return holidays
+
+
+async def _fill_leave_form(
+    page: Page,
+    leave_type: str,
+    start: str,
+    end: str,
+    half_day: bool,
+    reason: Optional[str],
+) -> bool:
+    """Fill the visible form and report whether half-day is available."""
+    await _ensure_on(page, "apply_leave")
+    await page.get_by_test_id(APPLY_TYPE).select_option(value=leave_type.upper())
+    # Let React render type-dependent controls such as the half-day checkbox.
+    await page.wait_for_timeout(50)
+    await page.get_by_test_id(APPLY_START).fill(start)
+    await page.get_by_test_id(APPLY_END).fill(end)
+
+    halfday_box = page.get_by_test_id(APPLY_HALFDAY)
+    halfday_available = await halfday_box.count() > 0
+    if halfday_available:
+        checked = await halfday_box.is_checked()
+        if checked != bool(half_day):
+            await halfday_box.click()
+
+    # Always fill this field, including with an empty string. Otherwise a
+    # previous check can leak its reason into the next request.
+    await page.get_by_test_id(APPLY_REASON).fill(reason or "")
+    return halfday_available
 
 
 async def validate_leave(
@@ -339,25 +411,71 @@ async def validate_leave(
     half_day: bool = False,
     reason: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Dry-run the request against the server's real rules, writing nothing.
-
-    Used before the confirmation gate so the human is never asked to approve
-    something that cannot succeed. Goes through the already-authenticated
-    session, same as read_holidays.
-    """
-    resp = await page.request.post(
-        f"{_api_origin(page)}/api/leaves/validate",
-        data={
-            "leave_type": leave_type.upper(),
-            "start_date": start,
-            "end_date": end,
-            "half_day": half_day,
-            "reason": reason,
-        },
+    """Fill the form, click its visible check action, and read the result."""
+    halfday_available = await _fill_leave_form(
+        page, leave_type, start, end, half_day, reason
     )
-    if not resp.ok:
-        raise ToolError(f"Could not validate the request (HTTP {resp.status}).")
-    return await resp.json()
+    if half_day and not halfday_available:
+        return {
+            "ok": False,
+            "errors": [
+                {
+                    "code": "HALF_DAY_UNAVAILABLE_IN_UI",
+                    "field": "half_day",
+                    "message": (
+                        "The selected leave type does not offer a half-day option "
+                        "in the application form."
+                    ),
+                    "context": {},
+                }
+            ],
+            "days": 0,
+        }
+
+    # Field changes clear any prior result. Wait for React to commit that
+    # state so a fast check can never accidentally read an older banner.
+    result = page.get_by_test_id(APPLY_VALIDATION_RESULT)
+    await page.wait_for_timeout(50)
+    if await result.count() and await result.is_visible():
+        raise ToolError("The leave form kept a stale validation result after its fields changed.")
+
+    await page.get_by_test_id(APPLY_VALIDATE).click()
+    try:
+        await result.wait_for(state="visible", timeout=8_000)
+    except Exception:
+        raise ToolError("The leave form did not show a validation result.")
+
+    ok = (await result.get_attribute("data-validation-ok")) == "true"
+    if ok:
+        shown = (await page.get_by_test_id(APPLY_VALIDATION_DAYS).inner_text()).strip()
+        try:
+            days = float(shown)
+        except ValueError:
+            raise ToolError(f"The validation result showed an unreadable day count: {shown!r}.")
+        return {"ok": True, "errors": [], "days": days}
+
+    import json
+
+    errors = []
+    rendered = page.get_by_test_id(APPLY_VALIDATION_ERROR)
+    for index in range(await rendered.count()):
+        item = rendered.nth(index)
+        raw_context = await item.get_attribute("data-error-context") or "{}"
+        try:
+            context = json.loads(raw_context)
+        except json.JSONDecodeError:
+            context = {}
+        errors.append(
+            {
+                "code": await item.get_attribute("data-error-code") or "UI_VALIDATION",
+                "field": await item.get_attribute("data-error-field") or "",
+                "message": (await item.inner_text()).strip(),
+                "context": context,
+            }
+        )
+    if not errors:
+        raise ToolError("The form said the request was invalid but showed no reason.")
+    return {"ok": False, "errors": errors, "days": 0}
 
 
 async def apply_leave(
@@ -368,20 +486,16 @@ async def apply_leave(
     half_day: bool = False,
     reason: Optional[str] = None,
 ) -> Dict[str, Any]:
-    await _ensure_on(page, "apply_leave")
-
-    await page.get_by_test_id(APPLY_TYPE).select_option(value=leave_type.upper())
-    await page.get_by_test_id(APPLY_START).fill(start)
-    await page.get_by_test_id(APPLY_END).fill(end)
-
-    halfday_box = page.get_by_test_id(APPLY_HALFDAY)
-    if await halfday_box.count() > 0:
-        checked = await halfday_box.is_checked()
-        if checked != bool(half_day):
-            await halfday_box.click()
-
-    if reason:
-        await page.get_by_test_id(APPLY_REASON).fill(reason)
+    halfday_available = await _fill_leave_form(
+        page, leave_type, start, end, half_day, reason
+    )
+    if half_day and not halfday_available:
+        return {
+            "ok": False,
+            "errors": [
+                "The selected leave type does not offer a half-day option in the application form."
+            ],
+        }
 
     await page.get_by_test_id(APPLY_SUBMIT).click()
 
@@ -577,7 +691,11 @@ async def _ensure_on(page: Page, page_key: str, fresh: bool = False) -> None:
     the rows to paint, because reloading on its own just moves the race.
     """
     path = PAGE_PATHS[page_key]
-    if path not in page.url:
+    # Origin as well as path. Nextcloud serves `/apps/dashboard`, and this
+    # window is shared with it - a bare `path in page.url` test reads that as
+    # "already on the LMS dashboard" and leaves every read below pointed at
+    # the wrong application. Same root cause as `_lms_origin`.
+    if not page.url.startswith(_lms_origin(page)) or path not in page.url:
         await goto_page(page, page_key)
     elif fresh:
         await page.reload(wait_until="networkidle")
@@ -586,13 +704,23 @@ async def _ensure_on(page: Page, page_key: str, fresh: bool = False) -> None:
         await _settle_rows(page, PAGE_ROW_MARKERS[page_key])
 
 
-def _origin(page: Page) -> str:
-    from urllib.parse import urlsplit
+def _lms_origin(page: Page) -> str:
+    """The LMS's own origin - remembered, never inferred from `page.url`.
 
-    parts = urlsplit(page.url)
-    return f"{parts.scheme}://{parts.netloc}"
+    This used to read the origin off whatever the page was currently showing,
+    which is correct exactly while the browser is on the LMS. It is not: this
+    one headed window is shared with Nextcloud Calendar (ADR-004), so any
+    calendar tool leaves it on Nextcloud's origin. Every LMS navigation after
+    that built its URL from Nextcloud's host and landed on a 404 that renders
+    as an empty page - so `read_leave_requests` returned nothing and reported
+    it as fact, which is the failure this codebase least tolerates.
 
+    Confirmed live once approved leave started writing a calendar event of its
+    own (ARCHITECTURE.md §6.5), which made the calendar a normal step in an
+    LMS task rather than a rare one: seven tests failed with the page sitting
+    at `http://localhost:8080/my-leaves` - the LMS's path on Nextcloud's host.
 
-def _api_origin(page: Page) -> str:
-    # The web app runs on :5173, the API on :8010 in this prototype.
-    return _origin(page).replace("5173", "8010")
+    `page` is still taken so callers read naturally and so this stays the one
+    place to change if a run ever drives two LMS instances.
+    """
+    return LMS_WEB_URL

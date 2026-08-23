@@ -1,7 +1,7 @@
 """MCP server exposing a self-hosted Nextcloud Calendar as tools, backed by
 real browser automation (no Nextcloud/CalDAV API calls).
 
-Same shape as the abandoned gcal/mcp_server.py: one persistent
+One persistent
 `NextcloudBrowser` shared across every tool call for the life of this
 process (lazily started on first use), because a browser session can't be
 recreated per call the way a stateless DB session can (see
@@ -25,7 +25,7 @@ from typing import Optional
 
 from mcp.server.mcpserver import MCPServer
 
-from ncal.browser import NextcloudBrowser, ToolError
+from ncal.browser import EventMayExistError, NextcloudBrowser, ToolError
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE_URL = os.getenv("NEXTCLOUD_URL", "http://localhost:8080")
@@ -85,11 +85,14 @@ async def list_events(range: str = "today") -> dict:
 async def create_event(
     title: str,
     date: str,
-    start_time: str,
-    end_time: str,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
     description: Optional[str] = None,
+    all_day: bool = False,
 ) -> dict:
     """Create a calendar event. Dates are YYYY-MM-DD, times are HH:MM (24h).
+
+    Set all_day=true to occupy the whole day and omit both times.
 
     Confirm the exact title, date and time with the user before calling
     this - it creates a real event on their calendar.
@@ -99,9 +102,103 @@ async def create_event(
     if auth_error:
         return auth_error
     try:
-        return await browser.create_event(title, date, start_time, end_time, description)
+        return await browser.create_event(
+            title, date, start_time, end_time, description, all_day=all_day
+        )
     except ToolError as exc:
         return {"ok": False, "error": str(exc)}
+
+
+def build_server(
+    browser: NextcloudBrowser,
+    name: str = "nextcloud-calendar",
+    artifact_dir: Optional[Path] = None,
+) -> MCPServer:
+    """An MCP server whose tools drive an *already-open* browser.
+
+    The standalone server above owns its own Chromium, which is right for an
+    external client but wrong for the agent: the agent has one headed window
+    that the human signed into, and Nextcloud's SSO session covers the LMS too.
+    A second browser would mean a second login and a second session.
+
+    Binding to the instance (not to its methods) keeps the tools honest about
+    late changes - a test that swaps `browser.create_event` still sees its
+    stand-in called, because the lookup happens per invocation.
+    """
+    server = MCPServer(
+        name=name,
+        instructions=(
+            "Tools for a self-hosted Nextcloud Calendar, driven through the real "
+            "browser UI. Dates are YYYY-MM-DD and times are HH:MM 24-hour."
+        ),
+    )
+
+    @server.tool()
+    async def list_events(
+        range: Optional[str] = None,
+        date: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> dict:
+        """Read calendar events. Give a preset range (today/tomorrow/this_week/
+        next_week/this_month), OR date=YYYY-MM-DD for one specific day at any
+        distance, OR start and end for a span. Every event carries its date."""
+        try:
+            events = await browser.list_events(range=range, date=date, start=start, end=end)
+        except ToolError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "events": events}
+
+    @server.tool()
+    async def create_event(
+        title: str,
+        date: str,
+        start_time: Optional[str] = None,
+        end_time: Optional[str] = None,
+        description: Optional[str] = None,
+        end_date: Optional[str] = None,
+        all_day: bool = False,
+    ) -> dict:
+        """Create a calendar event. end_date makes it span multiple days.
+
+        all_day=true books whole days instead of a slot inside them; omit
+        start_time and end_time when you use it, they are rejected together.
+
+        A failure reports whether the write may already have landed, via
+        `may_have_been_created`. That distinction decides whether a retry is
+        safe, and it cannot travel as an exception type across a protocol
+        boundary - so it travels in the payload instead.
+        """
+        try:
+            return await browser.create_event(
+                title=title, date=date, start_time=start_time,
+                end_time=end_time, description=description, end_date=end_date,
+                all_day=all_day,
+            )
+        except EventMayExistError as exc:
+            # Raised only after the Save click, where the CalDAV write has
+            # very likely succeeded and each retry would mint a new UUID.
+            return {"ok": False, "may_have_been_created": True, "error": str(exc)}
+        except ToolError as exc:
+            # Strictly before the write: nothing was created, retry is free.
+            return {"ok": False, "may_have_been_created": False, "error": str(exc)}
+
+    @server.tool()
+    async def delete_event(title: str, date: str) -> dict:
+        """Delete the event with this exact title on this date. The day is
+        re-read afterwards; success is only reported once it is really gone."""
+        try:
+            # artifact_dir is bound when the server is built, not passed per
+            # call: where a failure snapshot lands is the caller's business,
+            # and putting a filesystem path in the tool contract would leak
+            # agent internals into the protocol.
+            return await browser.delete_event(
+                title=title, date=date, artifact_dir=artifact_dir
+            )
+        except ToolError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    return server
 
 
 if __name__ == "__main__":

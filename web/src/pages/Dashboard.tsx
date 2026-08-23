@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { BalanceOut, LeaveRequestOut } from "../types";
+import type { BalanceOut, HolidayOut, LeaveRequestOut } from "../types";
 import { testids } from "../testids";
 import { formatDateRange } from "../dates";
 
 export default function Dashboard() {
   const [balances, setBalances] = useState<BalanceOut[] | null>(null);
   const [upcoming, setUpcoming] = useState<LeaveRequestOut[] | null>(null);
+  const [holidays, setHolidays] = useState<HolidayOut[] | null>(null);
 
   useEffect(() => {
     api.balances().then(setBalances);
@@ -18,6 +19,7 @@ export default function Dashboard() {
           .sort((a, b) => a.start_date.localeCompare(b.start_date))
       );
     });
+    api.holidays().then(setHolidays);
   }, []);
 
   return (
@@ -67,6 +69,34 @@ export default function Dashboard() {
           {upcoming?.length === 0 && (
             <tr>
               <td colSpan={4}>No upcoming leave.</td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+
+      <h2>Public holidays</h2>
+      <table className="leave-table" data-testid={testids.holidayList}>
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Holiday</th>
+          </tr>
+        </thead>
+        <tbody>
+          {holidays?.map((holiday) => (
+            <tr key={holiday.day} data-testid={testids.holidayRow(holiday.day)}>
+              <td>{holiday.day}</td>
+              <td>{holiday.name}</td>
+            </tr>
+          ))}
+          {holidays?.length === 0 && (
+            <tr data-testid={testids.holidayEmpty}>
+              <td colSpan={2}>No public holidays are configured.</td>
+            </tr>
+          )}
+          {holidays === null && (
+            <tr data-testid={testids.holidayLoading}>
+              <td colSpan={2}>Loading…</td>
             </tr>
           )}
         </tbody>

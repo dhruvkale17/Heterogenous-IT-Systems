@@ -17,12 +17,18 @@ export const testids = {
   navApprovals: "nav-approvals",
   navLogout: "nav-logout",
   navUserName: "nav-user-name",
+  navUserEmail: "nav-user-email",
+  navUserRole: "nav-user-role",
 
   applyType: "apply-type",
   applyStart: "apply-start",
   applyEnd: "apply-end",
   applyHalfday: "apply-halfday",
   applyReason: "apply-reason",
+  applyValidate: "apply-validate",
+  applyValidationResult: "apply-validation-result",
+  applyValidationDays: "apply-validation-days",
+  applyValidationError: "apply-validation-error",
   applySubmit: "apply-submit",
   applyError: "apply-error",
   applySuccess: "apply-success",
@@ -46,4 +52,7 @@ export const testids = {
   approvalError: "approval-error",
 
   holidayList: "holiday-list",
+  holidayRow: (day: string) => `holiday-row-${day}`,
+  holidayEmpty: "holiday-empty",
+  holidayLoading: "holiday-loading",
 } as const;

@@ -4,6 +4,7 @@ import type {
   HolidayOut,
   LeaveRequestOut,
   LeaveTypeOut,
+  LeaveValidationOut,
   UserOut,
 } from "./types";
 
@@ -51,6 +52,17 @@ export const api = {
 
   leaves: (status?: string) =>
     request<LeaveRequestOut[]>(`/api/leaves${status ? `?status=${status}` : ""}`),
+  validateLeave: (payload: {
+    leave_type: string;
+    start_date: string;
+    end_date: string;
+    half_day?: boolean;
+    reason?: string;
+  }) =>
+    request<LeaveValidationOut>("/api/leaves/validate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   applyLeave: (payload: {
     leave_type: string;
     start_date: string;

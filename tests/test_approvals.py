@@ -154,7 +154,7 @@ async def _login_as(browser: AgentBrowser, credentials):
         await page.get_by_test_id("login-submit").click()
 
     login_task = asyncio.create_task(simulate_human_login())
-    me = await browser.ensure_authenticated(emitter, API_URL, force=True, timeout_seconds=20)
+    me = await browser.ensure_authenticated(emitter, force=True, timeout_seconds=20)
     await login_task
     return me
 
@@ -224,10 +224,14 @@ async def _const(value):
     return value
 
 
-def make_loop(page, script, ask_user_fn=None, role="manager", name="Maya Rodriguez", **kw):
+async def make_loop(page, script, ask_user_fn=None, role="manager", name="Maya Rodriguez", **kw):
     llm = FakeLLM(script)
     emitter = EventEmitter("approvals-test", SCRATCH / "traces")
     ask_user_fn = ask_user_fn or (lambda q: _const("yes"))
+    from ncal.browser import NextcloudBrowser
+    from tests.test_agent_loop import connect_mcp
+    ncal = NextcloudBrowser.from_existing_page(page, os.getenv("NEXTCLOUD_URL", "http://localhost:8080"))
+    client = await connect_mcp(page, ncal)
     return (
         AgentLoop(
             page=page,
@@ -242,6 +246,7 @@ def make_loop(page, script, ask_user_fn=None, role="manager", name="Maya Rodrigu
             # construction with a TypeError instead of testing an approval.
             ncal_base_url=os.getenv("NEXTCLOUD_URL", "http://localhost:8080"),
             llm=llm,
+            mcp_client=client,
             **kw,
         ),
         llm,
@@ -349,7 +354,7 @@ async def test_approval_requires_confirmation_and_honours_no(manager_page):
             tool_call("c1", "approve_leave", {"request_id": request_id}),
             tool_call("c2", "finish", {"summary": "Did not approve."}),
         ]
-        loop, _ = make_loop(manager_page, script, ask_user_fn=decline)
+        loop, _ = await make_loop(manager_page, script, ask_user_fn=decline)
         await loop.run(f"approve request {request_id}")
 
         assert len(asked) == 1
@@ -376,7 +381,7 @@ async def test_confirmation_is_built_from_the_queue_not_the_model(manager_page):
             tool_call("c1", "approve_leave", {"request_id": request_id}),
             tool_call("c2", "finish", {"summary": "Stopped."}),
         ]
-        loop, _ = make_loop(manager_page, script, ask_user_fn=decline)
+        loop, _ = await make_loop(manager_page, script, ask_user_fn=decline)
         await loop.run(f"approve {request_id}")
 
         question = asked[0]
@@ -404,7 +409,7 @@ async def test_rejection_without_a_note_never_reaches_confirmation(manager_page)
             tool_call("c1", "reject_leave", {"request_id": request_id, "note": "   "}),
             tool_call("c2", "finish", {"summary": "Could not reject."}),
         ]
-        loop, _ = make_loop(manager_page, script, ask_user_fn=record)
+        loop, _ = await make_loop(manager_page, script, ask_user_fn=record)
         await loop.run(f"reject request {request_id}")
 
         assert asked == [], "the user must not be asked to confirm an incomplete rejection"
@@ -433,7 +438,7 @@ async def test_a_rejection_note_the_manager_never_gave_is_refused(manager_page):
             ),
             tool_call("c2", "finish", {"summary": "Could not reject."}),
         ]
-        loop, _ = make_loop(manager_page, script, ask_user_fn=record)
+        loop, _ = await make_loop(manager_page, script, ask_user_fn=record)
         # The manager never used any of those words.
         await loop.run(f"reject request {request_id}")
 
@@ -459,7 +464,7 @@ async def test_a_note_the_manager_did_give_is_accepted(manager_page):
             ),
             tool_call("c2", "finish", {"summary": "Rejected."}),
         ]
-        loop, _ = make_loop(manager_page, script, ask_user_fn=confirm)
+        loop, _ = await make_loop(manager_page, script, ask_user_fn=confirm)
         await loop.run(f"reject request {request_id}, we are short staffed that week")
 
         assert len(asked) == 1
@@ -488,7 +493,7 @@ async def test_an_invented_request_id_is_caught_and_the_real_queue_shown(manager
             tool_call("c1", "approve_leave", {"request_id": 987_654}),
             tool_call("c2", "finish", {"summary": "Could not find it."}),
         ]
-        loop, _ = make_loop(manager_page, script, ask_user_fn=record)
+        loop, _ = await make_loop(manager_page, script, ask_user_fn=record)
         await loop.run("approve request 987654")
 
         assert len(asked) == 1
@@ -519,7 +524,7 @@ async def test_an_employee_cannot_approve_anything(employee_page):
             tool_call("c1", "approve_leave", {"request_id": request_id}),
             tool_call("c2", "finish", {"summary": "I cannot do that."}),
         ]
-        loop, _ = make_loop(
+        loop, _ = await make_loop(
             employee_page, script, ask_user_fn=record, role="employee", name="Bob Okafor"
         )
         await loop.run(f"approve request {request_id}")
@@ -543,7 +548,7 @@ async def test_the_ledger_records_a_real_approval(manager_page):
             tool_call("c2", "cancel_leave", {"request_id": 987_654}),
             tool_call("c3", "finish", {"summary": false_summary}),
         ]
-        loop, _ = make_loop(manager_page, script)
+        loop, _ = await make_loop(manager_page, script)
         result = await loop.run(f"approve {request_id}")
 
         assert "Verified outcome" in result
@@ -559,10 +564,17 @@ async def test_the_ledger_records_a_real_approval(manager_page):
 
 
 def test_manager_tools_are_hidden_from_employees():
+    """Role filtering now applies to the MCP-DISCOVERED set, so the tools are
+    supplied here the way the loop supplies them at runtime rather than read
+    from a hard-coded list that no longer exists."""
     from agent.prompt import MANAGER_TOOL_NAMES, schemas_for_role
 
-    employee = {t["function"]["name"] for t in schemas_for_role("employee")}
-    manager = {t["function"]["name"] for t in schemas_for_role("manager")}
+    discovered = [
+        {"type": "function", "function": {"name": n, "description": "", "parameters": {}}}
+        for n in ("read_balances", "apply_leave", *MANAGER_TOOL_NAMES)
+    ]
+    employee = {t["function"]["name"] for t in schemas_for_role("employee", discovered)}
+    manager = {t["function"]["name"] for t in schemas_for_role("manager", discovered)}
 
     assert MANAGER_TOOL_NAMES & employee == set()
     assert MANAGER_TOOL_NAMES <= manager
@@ -586,8 +598,26 @@ def test_manager_rules_only_reach_a_managers_prompt():
     assert "MANAGER'S OWN WORDS" in manager
 
 
-def test_reject_leave_requires_a_note_in_its_schema():
-    from agent.prompt import required_args
+@pytest.mark.asyncio
+async def test_reject_leave_requires_a_note_in_its_schema():
+    """The note is what lands on the employee's record, so it must be
+    mandatory in the contract and not merely requested in prose.
 
-    assert required_args("reject_leave") == ["request_id", "note"]
-    assert required_args("approve_leave") == ["request_id"]
+    Asserted against the schema the MCP server actually advertises, which is
+    now the only definition of this tool - there is no second hand-written
+    copy in prompt.py to drift from it.
+    """
+    from agent.mcp_client import McpToolClient
+    from lms.mcp_browser_server import build_server
+
+    client = McpToolClient()
+    try:
+        await client.connect_in_process("leave-management", build_server(object()))
+        reject = client.descriptor("reject_leave")["input_schema"]
+        approve = client.descriptor("approve_leave")["input_schema"]
+
+        assert set(reject.get("required", [])) == {"request_id", "note"}
+        # A note on approval is optional; on rejection it is not.
+        assert set(approve.get("required", [])) == {"request_id"}
+    finally:
+        await client.aclose()

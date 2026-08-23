@@ -12,7 +12,6 @@ from agent.browser import AgentBrowser, AuthTimeoutError
 from agent.events import EventEmitter
 
 WEB_URL = os.getenv("LMS_WEB_URL", "http://localhost:5173")
-API_URL = os.getenv("LMS_API_URL", "http://localhost:8010")
 SCRATCH = Path(__file__).parent / "_scratch"
 
 
@@ -28,6 +27,6 @@ async def test_auth_handshake_times_out_if_nobody_signs_in():
     try:
         with pytest.raises(AuthTimeoutError):
             # Nobody fills in the login form - should give up quickly.
-            await browser.ensure_authenticated(emitter, API_URL, force=True, timeout_seconds=2)
+            await browser.ensure_authenticated(emitter, force=True, timeout_seconds=2)
     finally:
         await browser.stop()

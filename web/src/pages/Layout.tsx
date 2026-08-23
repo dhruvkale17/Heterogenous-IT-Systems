@@ -26,7 +26,16 @@ export default function Layout() {
           )}
         </nav>
         <div className="user-box">
-          <span data-testid={testids.navUserName}>{user?.full_name}</span>
+          <div className="user-identity">
+            <span data-testid={testids.navUserName}>{user?.full_name}</span>
+            <span className="user-meta">
+              <span data-testid={testids.navUserEmail}>{user?.email}</span>
+              {" · "}
+              <span className="user-role" data-testid={testids.navUserRole}>
+                {user?.role}
+              </span>
+            </span>
+          </div>
           <button data-testid={testids.navLogout} onClick={() => logout()}>
             Log out
           </button>

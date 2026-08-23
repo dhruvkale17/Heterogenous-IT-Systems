@@ -17,6 +17,29 @@ LMS_API_PORT=${LMS_API_PORT:-8010}
 LMS_WEB_PORT=${LMS_WEB_PORT:-5173}
 AGENT_PORT=${AGENT_PORT:-8100}
 
+# Fail with instructions rather than "No such file or directory". A fresh
+# clone has no .venv and no node_modules, and the errors bash gives for
+# those are not obvious if you have not set the project up before.
+if [ ! -x .venv/bin/uvicorn ]; then
+  echo "No Python environment found (.venv/bin/uvicorn is missing)."
+  echo
+  echo "  python3 -m venv .venv"
+  echo "  .venv/bin/pip install -r agent/requirements.txt -r lms/requirements.txt"
+  echo "  .venv/bin/playwright install chromium"
+  echo
+  echo "See README.md for the full setup."
+  exit 1
+fi
+
+if [ ! -d web/node_modules ]; then
+  echo "The web frontend has no dependencies installed."
+  echo
+  echo "  (cd web && npm install)"
+  echo
+  echo "See README.md for the full setup."
+  exit 1
+fi
+
 PIDS=()
 cleanup() {
   echo ""

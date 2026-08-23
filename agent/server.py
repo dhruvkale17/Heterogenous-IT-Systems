@@ -17,17 +17,22 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from playwright.async_api import Browser, async_playwright
 
 load_dotenv()
+
+from lms.mcp_browser_server import build_server as build_lms_server  # noqa: E402
+from ncal.browser import NextcloudBrowser  # noqa: E402
+from ncal.mcp_server import build_server as build_calendar_server  # noqa: E402
 
 from .browser import AgentBrowser, AuthTimeoutError  # noqa: E402
 from .events import ERROR, USER_MESSAGE, EventEmitter  # noqa: E402
 from .loop import AgentLoop  # noqa: E402
+from .mcp_client import McpToolClient  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 TRACES_DIR = ROOT / "traces"
@@ -39,7 +44,6 @@ CONSOLE_HTML = Path(__file__).resolve().parent / "console" / "index.html"
 FEATURE_DIR = ROOT / "feature"
 
 WEB_URL = os.getenv("LMS_WEB_URL", "http://localhost:5173")
-API_URL = f"http://localhost:{os.getenv('LMS_API_PORT', '8010')}"
 AUTH_TIMEOUT = int(os.getenv("AUTH_TIMEOUT_SECONDS", "180"))
 NEXTCLOUD_URL = os.getenv("NEXTCLOUD_URL", "http://localhost:8080")
 
@@ -150,33 +154,61 @@ def _trace_path(run_id: str) -> Path:
 
 @app.get("/api/systems")
 async def systems():
-    """Which of the agent's target systems are actually up.
+    """Check each target by loading its normal web UI in Playwright.
 
-    Reachability, not authentication: a session belongs to one WebSocket
-    connection and can expire mid-run, so a green dot promising "signed in"
-    would go stale the moment it was drawn. "The service is answering" is
-    both honest and the thing that has actually been wrong in practice -
-    twice this week a calendar task failed because Docker had stopped, which
-    this would have shown at a glance.
+    This deliberately does not ping an API/status endpoint. A login page is a
+    healthy result: this is reachability, not authentication, and the agent's
+    real headed session performs the human sign-in when a task starts.
     """
     checks = [
-        ("lms", "Leave Management", f"{API_URL}/api/leave-types"),
-        ("calendar", "Calendar", f"{NEXTCLOUD_URL}/status.php"),
+        ("lms", "Leave Management", f"{WEB_URL}/login"),
+        ("calendar", "Calendar", f"{NEXTCLOUD_URL}/apps/calendar"),
     ]
-    out = []
-    async with httpx.AsyncClient(timeout=3.0) as client:
-        for key, label, url in checks:
-            try:
-                resp = await client.get(url)
-                # Any HTTP answer means the service is up; 401 on a protected
-                # endpoint still proves it is listening and healthy.
-                out.append({"key": key, "label": label, "ok": True, "detail": f"HTTP {resp.status_code}"})
-            except Exception as exc:
-                out.append({
-                    "key": key, "label": label, "ok": False,
-                    "detail": type(exc).__name__,
-                })
+
+    async with async_playwright() as playwright:
+        try:
+            browser = await playwright.chromium.launch(headless=True)
+        except Exception as exc:
+            return {
+                "systems": [
+                    {
+                        "key": key,
+                        "label": label,
+                        "ok": False,
+                        "detail": f"Browser check failed: {type(exc).__name__}",
+                    }
+                    for key, label, _ in checks
+                ]
+            }
+        try:
+            out = await asyncio.gather(
+                *(_check_visible_ui(browser, key, label, url) for key, label, url in checks)
+            )
+        finally:
+            await browser.close()
     return {"systems": out}
+
+
+async def _check_visible_ui(browser: Browser, key: str, label: str, url: str) -> dict:
+    """Load one ordinary browser page and require visible body content."""
+    page = await browser.new_page()
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=8_000)
+        body = page.locator("body")
+        await body.wait_for(state="visible", timeout=3_000)
+        text = (await body.inner_text()).strip()
+        if not text:
+            raise RuntimeError("page rendered no visible text")
+        return {"key": key, "label": label, "ok": True, "detail": "Web UI loaded"}
+    except Exception as exc:
+        return {
+            "key": key,
+            "label": label,
+            "ok": False,
+            "detail": f"{type(exc).__name__}: UI did not load",
+        }
+    finally:
+        await page.close()
 
 
 @app.delete("/api/sessions/{run_id}")
@@ -246,19 +278,41 @@ class ConnectionSession:
                     await self.browser.start()
 
                 me = await self.browser.ensure_authenticated(
-                    emitter, API_URL, force=force_reauth, timeout_seconds=AUTH_TIMEOUT
+                    emitter, force=force_reauth, timeout_seconds=AUTH_TIMEOUT
                 )
 
-                loop = AgentLoop(
-                    page=self.browser.page,
-                    emitter=emitter,
-                    ask_user=self.ask_user,
-                    user_name=me["full_name"],
-                    user_role=me["role"],
-                    screenshots_dir=TRACES_DIR / run_id / "screenshots",
-                    ncal_base_url=NEXTCLOUD_URL,
-                )
-                await loop.run(text)
+                # Bring up the MCP layer for this run, bound to the browser
+                # session the human just authenticated. Both servers run in
+                # this process and share that one page - see
+                # agent/mcp_client.py for why the transport is in-process
+                # rather than stdio.
+                ncal = NextcloudBrowser.from_existing_page(self.browser.page, NEXTCLOUD_URL)
+                mcp_client = McpToolClient()
+                try:
+                    await mcp_client.connect_in_process(
+                        "leave-management",
+                        build_lms_server(self.browser.page),
+                    )
+                    await mcp_client.connect_in_process(
+                        "nextcloud-calendar",
+                        build_calendar_server(
+                            ncal, artifact_dir=TRACES_DIR / run_id / "diagnostics"
+                        ),
+                    )
+
+                    loop = AgentLoop(
+                        page=self.browser.page,
+                        emitter=emitter,
+                        ask_user=self.ask_user,
+                        user_name=me["full_name"],
+                        user_role=me["role"],
+                        screenshots_dir=TRACES_DIR / run_id / "screenshots",
+                        ncal_base_url=NEXTCLOUD_URL,
+                        mcp_client=mcp_client,
+                    )
+                    await loop.run(text)
+                finally:
+                    await mcp_client.aclose()
             except AuthTimeoutError as e:
                 await emitter.emit(ERROR, {"message": str(e)})
             except Exception as e:  # keep the socket alive even if a run blows up

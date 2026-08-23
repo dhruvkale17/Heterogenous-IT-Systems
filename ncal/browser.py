@@ -1,12 +1,10 @@
 """Persistent Chromium session driving a local, self-hosted Nextcloud
 Calendar instance.
 
-Same shape as the abandoned gcal/browser.py, minus the reason that attempt
-failed: Nextcloud is our own local Docker container, so there's no
-third-party anti-automation login wall to hit. Playwright's bundled
-Chromium is fine here - no need for a real Chrome install.
+Nextcloud runs as a local Docker container, so Playwright's bundled Chromium
+is enough here - no real Chrome install needed.
 
-Auth is still human-in-the-loop by design, even though this particular
+Auth is human-in-the-loop by design, even though this particular
 instance's admin password is a throwaway dev credential we generated
 ourselves: the point is to keep this code safe to point at someone's real
 self-hosted Nextcloud too, where the password would be real. This code
@@ -21,12 +19,18 @@ session (app version 6.5.3):
   `.fc-event-title` children. Not ARIA role="link" - that only holds when
   events are sparse; a busy day collapses them into unlabelled plain <div>s
   with no accessible role at all, confirmed live.
-- "Create new event" opens a "Simple event editor" popover directly - no
-  dropdown menu step, unlike Google Calendar. Title, location and
-  description are plain text inputs `.fill()` works on normally.
+- "Create new event" opens a "Simple event editor" popover directly, with no
+  intermediate menu step. Title, location and description are plain text
+  inputs `.fill()` works on normally.
 - The date fields (`input[placeholder="Select date"]`) are also plain
   text inputs `.fill()` works on directly, format "Aug 13, 2026" (no
   leading zero on day).
+- "All day" is a checkbox inside `.event-popover__all-day`, labelled "All
+  day". Its real `<input type="checkbox">` sits underneath @nextcloud/vue's
+  own styled content span, so an ordinary `.check()` times out on the
+  "receives pointer events" actionability check and clicking the visible
+  label does nothing at all (both confirmed live). `check(force=True)` on
+  the input works; turning it on removes both time fields from the popover.
 - The time fields are NOT plain text inputs, despite looking like one.
   They open a spinner-style picker (`@vuepic/vue-datepicker`) that ignores
   typed text entirely. The only reliable way to set a time is: click the
@@ -152,45 +156,31 @@ class NextcloudBrowser:
             await self._playwright.stop()
 
     async def is_signed_in(self) -> bool:
-        """Quick, non-blocking probe - does the page land on an authenticated
-        Nextcloud view, or get redirected to /login?"""
+        """Navigate to Calendar and verify that its visible grid rendered."""
         try:
             await self.page.goto(f"{self.base_url}/apps/calendar", wait_until="domcontentloaded")
         except Exception:
             return False
-        return "/login" not in self.page.url
+        return await self.is_signed_in_probe(timeout_ms=5_000)
 
-    async def is_signed_in_probe(self) -> bool:
-        """Same question as is_signed_in(), without navigating self.page.
+    async def is_signed_in_probe(self, timeout_ms: int = 250) -> bool:
+        """Check the currently rendered page without navigating or using HTTP.
 
         For polling while a human may be actively using self.page (e.g.
         mid-type on the login form): is_signed_in() calls self.page.goto(),
         which would yank the page away from under them on every poll tick.
-        This uses an out-of-band request that shares the browser context's
-        cookies instead, mirroring AgentBrowser._fetch_me on the LMS side.
-
-        Asks Nextcloud's own identity endpoint and trusts the status code.
-        The obvious-looking alternative - request /apps/calendar and look for
-        "/login" in the response URL, the way is_signed_in() reads page.url -
-        is wrong twice over, and was: `APIResponse.url` reports the URL that
-        was *requested*, not the redirect target, and Nextcloud answers a
-        non-browser request with a bare 401 rather than redirecting at all.
-        So the check found no "/login" either way and reported "signed in"
-        unconditionally. Confirmed live: every calendar tool then ran against
-        Nextcloud's login page and failed looking for a button that was never
-        going to be there, with no sign-in prompt ever shown to the human.
-
-        Errs toward False. A false negative costs one unnecessary sign-in
-        prompt; a false positive is the silent failure described above.
+        Instead, this observes the URL and the visible FullCalendar grid—the
+        same evidence a human has. A false negative costs one unnecessary
+        sign-in prompt; a false positive would send tools into a login page.
         """
+        if "/login" in self.page.url or "/apps/calendar" not in self.page.url:
+            return False
+        grid = self.page.locator(".fc-view-harness, .fc-view, .fc").first
         try:
-            resp = await self.page.request.get(
-                f"{self.base_url}/ocs/v2.php/cloud/user?format=json",
-                headers={"OCS-APIRequest": "true"},
-            )
+            await grid.wait_for(state="visible", timeout=timeout_ms)
         except Exception:
             return False
-        return resp.status == 200
+        return True
 
     async def _settle_grid(self, timeout_ms: int = 10_000) -> None:
         """Wait until the calendar grid has actually rendered.
@@ -448,14 +438,39 @@ class NextcloudBrowser:
                 return
         raise ToolError(f"Time picker shows {actual!r} after selecting {expected!r} (gave up after retry)")
 
+    async def _set_all_day(self, popover) -> None:
+        """Turn on the editor's "All day" switch, and confirm it took.
+
+        `force=True` is not laziness. @nextcloud/vue renders the real
+        `<input type="checkbox">` underneath its own styled content span, so
+        Playwright's "receives pointer events" check never passes and a plain
+        `.check()` times out; clicking the visible "All day" label instead
+        does nothing at all (both confirmed live against Calendar 6.5.3).
+        Forcing the click is the only thing that works, which is precisely why
+        the state is read back afterwards rather than assumed - and this all
+        happens before Save, so a failure here writes nothing.
+        """
+        checkbox = popover.get_by_role("checkbox", name="All day").first
+        try:
+            await checkbox.check(force=True, timeout=10_000)
+        except Exception as exc:
+            raise ToolError(f"Could not switch the event to all-day: {exc}")
+        await self.page.wait_for_timeout(400)
+        if not await checkbox.is_checked():
+            raise ToolError(
+                "The editor's 'All day' switch did not turn on, so this would have been "
+                "saved as a timed event instead. Nothing has been saved."
+            )
+
     async def create_event(
         self,
         title: str,
         date: str,
-        start_time: str,
-        end_time: str,
+        start_time: Optional[str] = None,
+        end_time: Optional[str] = None,
         description: Optional[str] = None,
         end_date: Optional[str] = None,
+        all_day: bool = False,
     ) -> Dict[str, Any]:
         """Create a real event via the Calendar app's "Simple event editor".
 
@@ -464,15 +479,35 @@ class NextcloudBrowser:
         editor always had two date fields - this only stops us writing the
         same value into both.
 
+        `all_day` occupies whole days rather than a slot inside them, and
+        makes `start_time`/`end_time` meaningless - they are not merely
+        ignored but rejected if supplied, because an all-day event that
+        quietly dropped the times a caller asked for would be a silent
+        wrong-value failure of exactly the kind this module keeps finding.
+
         Returns {"ok": True, "message": ...} or {"ok": False, "error": ...}.
         """
+        if all_day and (start_time or end_time):
+            raise ToolError(
+                "An all-day event has no start_time or end_time. Either omit them, "
+                "or set all_day=false. Nothing has been created."
+            )
+        if not all_day and not (start_time and end_time):
+            raise ToolError(
+                "A timed event needs both start_time and end_time (HH:MM, 24-hour). "
+                "For a whole day, set all_day=true instead. Nothing has been created."
+            )
+
         try:
             event_date = datetime.strptime(date, "%Y-%m-%d").date()
             event_end_date = (
                 datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else event_date
             )
-            start_h, start_m = (int(p) for p in start_time.split(":"))
-            end_h, end_m = (int(p) for p in end_time.split(":"))
+            if all_day:
+                start_h = start_m = end_h = end_m = 0
+            else:
+                start_h, start_m = (int(p) for p in start_time.split(":"))
+                end_h, end_m = (int(p) for p in end_time.split(":"))
         except ValueError as exc:
             raise ToolError(f"Bad date/time: {exc}")
 
@@ -488,7 +523,7 @@ class NextcloudBrowser:
         # 12:00-02:00 became a fourteen-hour overnight booking (confirmed
         # live, id=24). The agent then told the user it had kept the same
         # 12:00-14:00 time, so the mistake was invisible from the chat.
-        if event_end_date == event_date and (end_h, end_m) <= (start_h, start_m):
+        if not all_day and event_end_date == event_date and (end_h, end_m) <= (start_h, start_m):
             raise ToolError(
                 f"end_time {end_time} is not after start_time {start_time} on the same day. "
                 f"If you meant the afternoon, use 24-hour time (e.g. {end_h + 12:02d}:{end_m:02d}). "
@@ -526,20 +561,30 @@ class NextcloudBrowser:
             await title_input.wait_for(state="visible", timeout=10_000)
             await title_input.fill(title)
 
+            # All day first: switching it on removes both time fields from the
+            # popover, so anything written into them beforehand is discarded
+            # along with the fields. The date fields survive the switch, but
+            # they are filled afterwards anyway - the toggle re-renders that
+            # row, and reading a value back is only meaningful once nothing
+            # else is going to redraw it.
+            if all_day:
+                await self._set_all_day(popover)
+
             date_inputs = popover.locator('input[placeholder="Select date"]')
-            time_inputs = popover.locator('input[placeholder="Select time"]')
             await date_inputs.nth(0).fill(_format_date(event_date))
             await date_inputs.nth(1).fill(_format_date(event_end_date))
 
-            await self._set_time(time_inputs.nth(0), start_h, start_m)
-            # The time picker doesn't auto-close when another field is
-            # clicked - its overlay keeps intercepting pointer events until
-            # explicitly dismissed by clicking elsewhere in the dialog.
-            await title_input.click()
-            await self.page.wait_for_timeout(300)
-            await self._set_time(time_inputs.nth(1), end_h, end_m)
-            await title_input.click()
-            await self.page.wait_for_timeout(300)
+            if not all_day:
+                time_inputs = popover.locator('input[placeholder="Select time"]')
+                await self._set_time(time_inputs.nth(0), start_h, start_m)
+                # The time picker doesn't auto-close when another field is
+                # clicked - its overlay keeps intercepting pointer events until
+                # explicitly dismissed by clicking elsewhere in the dialog.
+                await title_input.click()
+                await self.page.wait_for_timeout(300)
+                await self._set_time(time_inputs.nth(1), end_h, end_m)
+                await title_input.click()
+                await self.page.wait_for_timeout(300)
 
             if description:
                 await popover.get_by_placeholder("Add a description", exact=False).fill(description)
@@ -589,9 +634,10 @@ class NextcloudBrowser:
             raise ToolError(f"Could not create the event: {exc}")
 
         span = date if event_end_date == event_date else f"{date} to {end_date}"
+        when = "all day" if all_day else f"{start_time}-{end_time}"
         return {
             "ok": True,
-            "message": f"Created '{title}' on {span} {start_time}-{end_time}",
+            "message": f"Created '{title}' on {span} {when}",
         }
 
     async def _open_menu_containing_delete(self) -> "Any":

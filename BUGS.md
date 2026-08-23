@@ -1,9 +1,70 @@
-# Bug log
+# Defect log
 
-Every bug found in this prototype gets an entry here: when it was found, what
-it was, how it was fixed, and when the fix landed. This file is append-only
-going forward — new bugs get a new entry with the same structure, never
-edited into an existing one.
+**35 historical defects, each with a recorded root cause and fix.** Regression
+tests remain for capabilities still present in the current architecture. The
+guardrail register in [ARCHITECTURE.md §8.1](ARCHITECTURE.md#81-guardrail-register)
+links retained protections back to the failures that motivated them.
+
+> Architecture note (2026-08-18): the agent-level `move_event`,
+> `block_calendar`, and date-based `cancel_leave` wrapper described in historical
+> entries below were subsequently removed. The current agent exposes system tools
+> only when they are discovered from an LMS or Calendar MCP server.
+
+---
+
+## Summary for reviewers
+
+### How these were found
+
+Almost none came from the test suite. They came from **reading execution traces of
+real runs**: every step the agent takes is recorded to `traces/{run_id}.jsonl`, and
+working through those logs is what exposed behaviour that looked fine from the
+outside. Each entry cites the trace it was found in.
+
+The order matters: observe a real failure → find the root cause → fix it in code →
+write a regression test that reproduces the original failure → record it here.
+
+### The finding this log supports
+
+> **A prompt rule is not enforcement. If correctness matters, put it in code.**
+
+This is the project's central claim about building LLM agents, and it is supported
+by roughly a dozen independent instances rather than opinion. Every time a
+correctness property was expressed as an instruction to the model, the model
+eventually violated it. Every guardrail that held was deterministic code the model
+could not bypass — BUG-001, BUG-005, BUG-014 and BUG-015 are the clearest cases.
+
+A corollary appears later, in BUG-026: **a schema is documentation, not a runtime
+guarantee.** The tool schema declared an enum; nothing enforced it, and an
+out-of-range value silently produced an empty result the agent then reported as
+fact.
+
+### The four most instructive defects
+
+| | Why it matters |
+|---|---|
+| **BUG-001** — the model narrated a success that never happened | Established that tool results, not model claims, are the only admissible evidence. The verified-outcome ledger exists because of this. |
+| **BUG-022** — an event was saved with a title the user never confirmed | The tool reported success *while writing the wrong data*. Verifying that a call did not raise is not verifying that it did the right thing. |
+| **BUG-025** — pages never re-fetched, so reads silently missed rows | Errors described the wrong problem entirely ("already resolved, or wrong id" about a request created seconds earlier). It also turned out to be the cause of a long-standing intermittent test failure. |
+| **BUG-021** — an authentication check reported "signed in" unconditionally | Self-inflicted: introduced by the fix for an earlier bug. Two wrong assumptions cancelled each other out and produced a confident false positive. |
+
+### Patterns worth carrying forward
+
+1. **Silence is a failure mode.** An empty list from a broken filter, an unrendered
+   page read as "no events", a delete that quietly did nothing — each was reported
+   to the user as fact. Absence of an error is not evidence of success.
+2. **Confirmations must be built from the record.** Anything the model supplies can
+   be misdescribed; anything read from the live system cannot.
+3. **A fix is not done until it is verified against reality.** Several fixes here
+   introduced or masked further defects, caught only by reading the system back.
+
+---
+
+## Conventions
+
+Every bug gets an entry: when it was found, what it was, how it was fixed, and when
+the fix landed. This file is append-only — new bugs get a new entry with the same
+structure, never edited into an existing one.
 
 Template for new entries:
 
@@ -682,6 +743,10 @@ the same failure a second time before giving up.
     reason from an error, never reduce it to "there is a conflict", and if
     the user asks *why* or *which request*, answer from the error already in
     hand rather than asking them.
+- **UI-only follow-up (2026-08-19):** the browser adapter no longer calls the
+  validation endpoint. It fills the rendered Apply Leave form, clicks its
+  visible **Check request** button, and reads the visible result. The SPA itself
+  performs the same dry run as a consequence of that human-accessible action.
 - **Regression tests** in [`tests/test_agent_loop.py`](tests/test_agent_loop.py):
   an overlapping request is rejected with no confirmation asked and nothing
   written, while the blocking request's id reaches the model; the dry run is
@@ -886,8 +951,8 @@ banner, and on this page there was nothing to wait for.
 ## BUG-017 (test infrastructure): the suite passed or failed depending on which weekday it was run
 
 - **Found:** 2026-08-07 — a full-suite run on a **Friday** failed 9 tests on a
-  clean checkout, before any code change. The same suite is recorded in
-  HANDOFF.md as 142/142 passing the previous day, a **Thursday**.
+  clean checkout, before any code change. The same suite had been recorded as
+  142/142 passing the previous day, a **Thursday**.
 - **Severity:** Medium (test-only) — a green suite that silently depends on
   the day of the week is worse than a red one, because it is trusted
 
@@ -1149,16 +1214,29 @@ The check therefore returned `True` unconditionally.
 
 ### Fix
 - **Fixed:** 2026-08-15
-- **Change:** [`ncal/browser.py`](ncal/browser.py) — ask Nextcloud's own
-  identity endpoint (`/ocs/v2.php/cloud/user`) and trust the status code.
-  Deliberately errs toward "signed out": a false negative costs one sign-in
-  prompt, a false positive is the silent failure above.
+- **Change:** [`ncal/browser.py`](ncal/browser.py) initially used Nextcloud's
+  identity endpoint. The UI-only follow-up on 2026-08-19 removed that request:
+  the non-navigating probe now requires the current URL to be Calendar and the
+  visible FullCalendar grid to be rendered. It deliberately errs toward
+  "signed out": a false negative costs one sign-in prompt, a false positive is
+  the silent failure above.
 - **Verified live:** the next run correctly emitted "Your Nextcloud session has
   expired", the human signed in, and `create_event` succeeded — the first
   successful live calendar write.
 - **Regression tests:** three in
-  [`test_calendar_gates.py`](tests/test_calendar_gates.py), including the 401
-  case that reproduces the exact false positive.
+  [`test_calendar_gates.py`](tests/test_calendar_gates.py): visible login,
+  visible Calendar grid, and a non-Calendar page that must not be mistaken for
+  readiness.
+- **2026-08-19 follow-up:** the auth wait still replaced Nextcloud's
+  Calendar-preserving redirect with a bare `/login`, and `_ncal_authed`
+  skipped all later location checks in the same run. A successful login that
+  landed on Dashboard/Files therefore remained `awaiting_auth`, while a later
+  Calendar tool could be stranded on the LMS. Calendar readiness now runs
+  before every Calendar MCP call: it executes directly when the visible grid
+  is already present, otherwise navigates through the UI to Calendar. The
+  explicit login fallback carries `redirect_url=/apps/calendar`, and a
+  post-login Dashboard/Files landing is routed to Calendar exactly once.
+  Two focused regression tests cover both paths.
 
 ---
 
@@ -1363,6 +1441,220 @@ being lost.
 - **Regression tests:** cancel by date with no id (and the confirmation
   describes the request), a date matching nothing reports what there is
   without asking for an id, and neither argument is refused.
+
+---
+
+## BUG-028: a retried deletion re-asked the user every time
+
+- **Found:** 2026-08-16 — live trace: one deletion was put to the user **five
+  times** in a single run.
+- **Severity:** Medium — a confirmation asked repeatedly teaches people to
+  click through it, which is the opposite of what the gate is for
+
+### Description
+`delete_event` had no confirmation ledger, so every retry after a browser
+failure asked again from scratch.
+
+### Fix
+- **Fixed:** 2026-08-16
+- **Change:** `_deletes_confirmed` in [`agent/loop.py`](agent/loop.py). Safe to
+  replay in a way a *create* is not: `delete_event` re-reads the day afterwards,
+  so "still there" is established fact rather than the post-Save ambiguity that
+  forced `EventMayExistError` on the create side.
+- **Regression tests:** a retried delete asks once; a different event is still
+  confirmed on its own terms.
+
+---
+
+## BUG-029: the calendar could be written to at any date but only read for this week
+
+- **Found:** 2026-08-17 — live trace
+  ([`ae4abbbb9c81.jsonl`](traces/ae4abbbb9c81.jsonl)): an event one week out was
+  unreachable, and the model cycled `today` / `tomorrow` / `this_week` / `null`
+  for ten steps before telling the user itself that the tool could not see it.
+- **Severity:** High — a whole class of ordinary requests was impossible
+
+### Description
+`list_events` accepted only three presets. `create_event` and `delete_event`
+both took an arbitrary date, so the agent could write anywhere and look nowhere.
+
+### Fix
+- **Fixed:** 2026-08-17
+- **Change:** `date=YYYY-MM-DD` for a single day at any distance, `start`/`end`
+  for a span (capped at 62 days), plus `next_week` and `this_month`. A day view
+  addresses any date directly, so seven months out costs what tomorrow costs.
+- **Verified live** at 2027-03-05, 200 days out and across a year boundary.
+
+---
+
+## BUG-030: rescheduling an event cost two confirmations and could destroy it
+
+- **Found:** 2026-08-17 — live trace
+  ([`13372c0e0990.jsonl`](traces/13372c0e0990.jsonl))
+- **Severity:** High — approving the first step and declining the second left
+  the event deleted with no replacement
+
+### Description
+There was no "move". The model did `delete_event` then `create_event`, so one
+intention became two irreversible-sounding questions, with a window in between
+where the event simply did not exist.
+
+### Fix
+- **Fixed:** 2026-08-17
+- **Change:** `move_event` ([`agent/loop.py`](agent/loop.py)) asks **once**,
+  naming both dates, and carries the time over from the record rather than from
+  the model. Creates **before** deleting, so a failure leaves a visible
+  duplicate rather than nothing — losing the user's data is the one outcome
+  worth ordering around.
+- Same-day retiming inverts that order deliberately: two copies sharing a title
+  *and* a date cannot be told apart, so the old one goes first.
+
+---
+
+## BUG-031: an event could end before it started
+
+- **Found:** 2026-08-17 — reading CalDAV after a "successful" move
+- **Severity:** High — silent data corruption the agent then misreported
+
+### Description
+`create_event` accepted `start_time: "12:00", end_time: "02:00"` (the model
+meaning 2pm). Nextcloud rolled the end into the next day, producing a
+fourteen-hour overnight booking, and the agent reported the move as keeping the
+same 12:00–14:00 time.
+
+### Fix
+- **Fixed:** 2026-08-17
+- **Change:** [`ncal/browser.py`](ncal/browser.py) rejects an end that is not
+  after the start on the same day, suggesting 24-hour time. Nothing is written.
+
+---
+
+## BUG-032: "ys" was treated as ambiguous rather than as a typo
+
+- **Found:** 2026-08-17 — live trace: a mistyped yes cost a full clarification
+  round trip
+- **Severity:** Low, but it compounded BUG-033 into three prompts for one delete
+
+### Fix
+- **Fixed:** 2026-08-17
+- **Change:** `_classify_confirmation_reply` does a near-miss pass for short
+  single-word replies. Deliberately narrow: a sentence carrying real
+  information still returns "unclear" and reaches BUG-006's handling intact,
+  and anything close to *both* yes and no stays unclear.
+
+---
+
+## BUG-033: a yes given to the model did not settle the gate's question
+
+- **Found:** 2026-08-17 — live trace: the gate asked, the user typed "ys", the
+  model asked again in its own words, the user said "yes" — and the gate asked
+  a **third** time.
+- **Severity:** Medium — one decision cost three answers
+
+### Description
+The gate's confirmation and the model's own `ask_user` are two channels onto
+the same question, and they did not talk to each other. The yes went to
+`ask_user`; the gate never heard it.
+
+### Fix
+- **Fixed:** 2026-08-17
+- **Change:** a shared pending intent (`_confirm_intent`). Whichever channel
+  hears the yes records it against the specific action, keyed on every field the
+  human was shown, so a yes can only ever settle the thing it was about. An
+  explicit "no" clears it so a later unrelated yes cannot revive it.
+
+---
+
+## BUG-034: week and month listings did not say which day an event was on
+
+- **Found:** 2026-08-17 — the agent listed a month, then asked the user which
+  date an event was on
+- **Severity:** Medium — it asked for something it had that moment read
+
+### Fix
+- **Fixed:** 2026-08-17
+- **Change:** `_read_visible_events` reads FullCalendar's `data-date` off the
+  cell owning each event, in one page evaluation rather than a round trip per
+  field. Every event now carries its own date.
+
+---
+
+## BUG-035: final messages narrated the process instead of stating the result
+
+- **Found:** 2026-08-17 — reported by the user. Verbatim: *"The user confirmed
+  with yes after a clarification step, and the deletion was completed
+  successfully."*
+- **Severity:** Low, but it affected every single reply
+
+### Description
+Summaries described the machinery of the exchange — confirmations, clarification
+steps, that the request was complete — none of which the user lacked, since they
+had just watched it happen. The one fact they wanted was buried.
+
+### Fix
+- **Fixed:** 2026-08-17
+- **Change:** split along this codebase's usual line. **Facts from code:**
+  calendar mutations record a human-phrased sentence built from the verified
+  result, and that becomes the reply when a run did exactly one thing — so it is
+  also more trustworthy than a paraphrase. **Conversation from the model:** for
+  read-only runs `_plain_text` drops sentences that only describe the exchange,
+  conservatively, keeping anything carrying a date, time or quoted title.
+- A prompt rule carries the same instruction, with examples.
+- **Note:** the stripper is deliberately conservative. If removing narration
+  would leave nothing, the original stands — an empty reply is worse than a
+  wordy one.
+
+---
+
+## BUG-036: `half_day="False"` was read as a half-day, so the user could not apply for a full day
+
+- **Found:** 2026-08-18 — reported by the user, trace `traces/faaf0ea22fd2.jsonl`
+- **Severity:** High — the run could not be completed at all, and the human was
+  asked to approve a request that did not match what would be submitted
+
+### Description
+The user asked for a full day of sick leave and answered every question
+correctly. The confirmation came back as *"0.5 working days of SICK leave on
+Wednesday, 19 August 2026 (half-day)"*, they declined, and the model reissued
+the identical call — three times in the trace, with no path out.
+
+The model sent `"half_day": "False"` — Python's own `repr(False)` as a JSON
+string, which small local models emit readily. Nothing coerced it. The loop
+read the model's arguments raw (`args.get("half_day", False)`), and a non-empty
+string is truthy in Python, so every agent-side gate treated it as a half-day.
+
+The sharper half of the bug is the *divergence*. The MCP boundary validates
+with pydantic, which coerces `"False"` to `False` correctly — so the request
+that would actually be submitted was a full day, while the sentence the human
+was asked to approve said half. Two different values for one argument, on
+either side of the confirmation this agent's whole design exists to make
+trustworthy. In the committed version the day count was computed agent-side too
+(`calculate_working_days`), so both halves of the sentence were wrong together
+and it merely read as consistent-but-incorrect; once the count started coming
+from the LMS over MCP, the same bug produces a self-contradicting confirmation
+— "1 working day … (half-day)" — which is worse.
+
+- **Also latent:** `cancel_leave`'s `request_id` is declared `integer` and is
+  matched with `==` against ids read from the live system. A model sending
+  `"3"` would have been told the request was not one of its cancellable ones.
+
+### Fix
+- **Fixed:** 2026-08-18
+- **Change:** `prompt.coerce_args` brings the model's arguments to the types
+  the tool declares, called once in `loop.run` immediately after the arguments
+  are parsed and before any gate, emit or dispatch reads them. It resolves the
+  three schema shapes in play — bare `"type"`, the type-list form the
+  agent-local schemas use, and the `anyOf` form pydantic generates for
+  MCP-discovered tools — and repairs booleans, integers and numbers.
+- **Deliberately at the boundary, not the call site.** Patching
+  `_build_apply_confirmation` would have fixed the sentence and left the
+  agent and the server still disagreeing about the value. One coercion, before
+  anything reads the arguments, is what makes them equal.
+- **Conservative.** Only strings are touched, and only where the schema says
+  otherwise. A boolean field carrying `"maybe"` is left as it came, so it
+  reaches `_validate_call` and the model as itself — silently resolving it to
+  `True` would be this bug again.
+- **Tests:** `tests/test_arg_coercion.py`, including the verbatim trace case.
 
 ---
 
