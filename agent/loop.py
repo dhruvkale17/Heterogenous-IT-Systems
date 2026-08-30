@@ -970,7 +970,80 @@ class AgentLoop:
             return True
         return False
 
-    async def _ensure_ncal_authenticated(self) -> None:
+    async def _calendar_session_ready(self) -> bool:
+        """Can the calendar be written to right now? Never raises, never waits.
+
+        Asked twice per leave application, deliberately. Once before the
+        confirmation, so the question can only promise what it can deliver
+        (BUG-013), and again at the write itself - because the human may have
+        signed in during the pause, which is exactly what a confirmation that
+        found no session asks them to do.
+        """
+        try:
+            return await self._ncal_session_live()
+        except Exception:
+            # A broken browser is not a signed-out one, but for the purpose of
+            # "dare I promise this?" they are the same answer. The write path
+            # keeps the distinction, because there it changes what to tell the
+            # user afterwards.
+            return False
+
+    async def _ensure_calendar_for_leave(self) -> bool:
+        """Get a Nextcloud session for the leave's calendar event, asking the
+        human to sign in if there isn't one.
+
+        The same handshake every calendar tool goes through - it navigates the
+        shared window to Nextcloud's login, emits AWAITING_AUTH so the console
+        shows it, and polls until the human is in. The leave path used to skip
+        it and merely report "not signed in", so a task that said "apply for
+        leave AND create an event in calendar" got the LMS login and never the
+        calendar one (trace 329ca15b896d).
+
+        Called before the confirmation and before any write, which is the only
+        moment when signing in still changes the outcome. Blocking is therefore
+        free here in a way it is not after the leave is filed - nothing is
+        pending, and the wait is the user's own decision to make.
+
+        Waits 45s rather than the 180s a calendar task gets
+        (`LEAVE_CALENDAR_AUTH_TIMEOUT_SECONDS`). The asymmetry is deliberate:
+        there, the login is the task and there is nothing to do without it;
+        here the leave proceeds either way, so a user who does not want the
+        calendar entry should not be held for three minutes to say so.
+
+        Never raises. A timeout or a broken browser is not a reason to lose a
+        leave application that has not happened yet; it just means the
+        confirmation below has to say the calendar entry is not coming.
+
+        Anything that is NOT a timeout is still swallowed - the leave must
+        survive it - but it is emitted first. A blanket silent catch here made
+        a broken handshake indistinguishable from a user who simply did not
+        sign in, and both render to the user as "not signed in to Nextcloud";
+        the run would degrade forever with nothing in the trace to show for it.
+        Confirmed by a stale test stub whose signature no longer matched: the
+        TypeError vanished and the flow looked like an ordinary declined login.
+        """
+        try:
+            await self._ensure_ncal_authenticated(
+                timeout_seconds=int(os.getenv("LEAVE_CALENDAR_AUTH_TIMEOUT_SECONDS", "45"))
+            )
+            return True
+        except TimeoutError:
+            # The expected outcome: they were asked and did not sign in.
+            return False
+        except Exception as exc:
+            await self.emitter.emit(
+                ERROR,
+                {
+                    "message": (
+                        f"The Nextcloud sign-in step failed unexpectedly "
+                        f"({type(exc).__name__}: {exc}). The leave itself is unaffected; "
+                        "its calendar entry will not be created."
+                    )
+                },
+            )
+            return False
+
+    async def _ensure_ncal_authenticated(self, timeout_seconds: Optional[int] = None) -> None:
         """Put the shared browser on a verified Calendar page before a tool.
 
         Authentication and location are separate facts in a shared browser.
@@ -985,11 +1058,19 @@ class AgentLoop:
         destination.  Some Nextcloud configurations still land on Dashboard
         or Files after login, so the polling loop notices that completed
         transition and performs one final UI navigation to Calendar.
+
+        `timeout_seconds` overrides the default wait.  How long to hold a
+        conversation open for a login is not a property of the login but of
+        what is waiting on it: a calendar task cannot proceed without one, so
+        it waits the full time, while a leave application only loses its
+        calendar entry, so it gives up sooner rather than making the user
+        stare at a login they may not want.
         """
         if await self._ncal_session_live():
             return
 
-        timeout_seconds = int(os.getenv("AUTH_TIMEOUT_SECONDS", "180"))
+        if timeout_seconds is None:
+            timeout_seconds = int(os.getenv("AUTH_TIMEOUT_SECONDS", "180"))
         if "/login" not in self.page.url:
             # A failed /apps/calendar navigation can be a bare 401 rather than
             # a redirect.  Open the real login UI explicitly, preserving the
@@ -1002,8 +1083,8 @@ class AgentLoop:
             AWAITING_AUTH,
             {
                 "message": (
-                    "Your Nextcloud session has expired - waiting for you to sign in "
-                    "again in the browser window…"
+                    "Waiting for you to sign in to Nextcloud in the browser window "
+                    "that just opened…"
                 ),
                 "timeout_seconds": timeout_seconds,
             },
@@ -1681,10 +1762,18 @@ class AgentLoop:
         # Safety-critical: confirmation lives here, not in the prompt, so
         # it holds regardless of what the model asked (or didn't ask)
         # beforehand - same reasoning as cancel_leave's gate (BUG-005).
+        # The calendar's own pre-flight, and the reason it sits here rather
+        # than beside the write: the confirmation below promises a calendar
+        # event, and a promise made to a human has to be checked before it is
+        # made, not after. Discovering the session is gone *after* the yes
+        # spends their decision on something that could not happen and leaves
+        # the leave filed and irreversible - BUG-013's lesson, which the LMS
+        # half of this gate has followed since it was written.
         calendar_title = _leave_event_title(reason, half_day)
+        calendar_ready = await self._ensure_calendar_for_leave()
         question = await self._build_apply_confirmation(
             leave_type, start_str, end_str, half_day, reason, preflight.get("days"),
-            calendar_title=calendar_title,
+            calendar_title=calendar_title, calendar_ready=calendar_ready,
         )
         verdict, reply = await self._confirm(question)
         if verdict == "yes":
@@ -1956,7 +2045,7 @@ class AgentLoop:
     async def _build_apply_confirmation(
         self, leave_type: str, start_str: str, end_str: str,
         half_day: bool, reason: Optional[str], days: Optional[float] = None,
-        calendar_title: Optional[str] = None,
+        calendar_title: Optional[str] = None, calendar_ready: bool = True,
     ) -> str:
         """Build the confirmation question, including the real working-day
         count - weekends and public holidays excluded.
@@ -1982,11 +2071,27 @@ class AgentLoop:
         # human to approve the consequence of a decision they just made, and
         # asking it *after* the leave is filed would be worse still - there is
         # no "no" left to give at that point.
-        calendar_text = (
-            f" I'll also block those days out on your calendar as \"{calendar_title}\"."
-            if calendar_title
-            else ""
-        )
+        #
+        # And when the calendar cannot be written, the question says so INSTEAD
+        # of promising it. Observed live (trace 329ca15b896d): the question
+        # promised "I'll also block those days out on your calendar", the user
+        # said yes, the leave was filed, and only then did the write find no
+        # Nextcloud session. They had asked for the calendar entry in the very
+        # same sentence as the leave. The remedy is named here, while a yes is
+        # still worth something - and the write re-checks, so signing in during
+        # this pause is enough to make it happen after all.
+        if not calendar_title:
+            calendar_text = ""
+        elif calendar_ready:
+            calendar_text = (
+                f" I'll also block those days out on your calendar as \"{calendar_title}\"."
+            )
+        else:
+            calendar_text = (
+                f" I can NOT add \"{calendar_title}\" to your calendar - you are not signed in "
+                "to Nextcloud in the browser window. Sign in there now and I'll add it when "
+                "you confirm; otherwise the leave is filed with no calendar entry."
+            )
         # Weekday-bearing human format, not ISO: "Monday, 10 August 2026" makes
         # a wrong date obvious when the user asked for a Thursday, which raw
         # "2026-08-10" does not. This is the last line of defence for dates the

@@ -368,6 +368,21 @@ before either write happens, so the single yes authorises both — asking about 
 event afterwards would be worse than not asking, because the leave is filed by
 then and there is no "no" left to give.
 
+**The calendar is pre-flighted too, for the same reason the LMS is (BUG-013),
+and the human is asked to sign in there and then.** Before the confirmation and
+before any write, `_ensure_calendar_for_leave` runs the same handshake every
+calendar tool goes through — it navigates the shared window to Nextcloud's login,
+emits `awaiting_auth`, and waits. Blocking is free at that point and unacceptable
+after it: nothing is filed yet, so the wait is the user's own decision to make. If
+they sign in, the confirmation promises the event; if they never do, it says
+plainly that it cannot add it, and the leave still goes through on its own terms.
+The write then re-checks rather than trusting the pre-flight, so signing in during
+the confirmation pause is also enough. This was missing
+in the first version and failed live (trace `329ca15b896d`): the question promised
+the calendar entry, the user said yes, the leave was filed irreversibly, and only
+then did the write find no session — with the user having asked for the leave and
+the calendar entry in one sentence.
+
 Three properties, in order of how badly getting them wrong would hurt:
 
 | Property | Why | How |

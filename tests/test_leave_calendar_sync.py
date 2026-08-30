@@ -141,6 +141,36 @@ def make_loop(client, calendar, script, ask):
     return loop
 
 
+def stub_signin(loop, calendar, *, outcome):
+    """Stand in for the Nextcloud sign-in handshake.
+
+    Explicit on purpose. Without it these tests reach the right end state by
+    accident - the real handshake calls page.goto(), FakePage has no such
+    method, and _ensure_calendar_for_leave's except-clause swallows the
+    AttributeError. That passes for the wrong reason and would keep passing if
+    the handshake were removed entirely.
+
+    outcome "signs_in"  - the human signs in while being asked
+    outcome "times_out" - they never do
+    outcome "already"   - there was a session all along, so no prompt is shown
+    """
+    calls = []
+
+    async def handshake(timeout_seconds=None):
+        calls.append(timeout_seconds)
+        if outcome == "signs_in":
+            calendar.signed_in = True
+            return
+        if outcome == "times_out":
+            raise TimeoutError("No successful Nextcloud sign-in detected within 180s.")
+
+    async def already(timeout_seconds=None):
+        calls.append(timeout_seconds)
+
+    loop._ensure_ncal_authenticated = already if outcome == "already" else handshake
+    return calls
+
+
 def _yes_recorder(questions):
     async def ask(question: str) -> str:
         questions.append(question)
@@ -266,6 +296,258 @@ async def test_the_single_confirmation_names_the_calendar_event():
         assert "calendar" in questions[0].lower()
         # And it is asked before either write happens.
         assert lms.applied and calendar.created
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_the_confirmation_does_not_promise_a_calendar_it_cannot_write():
+    """Live failure, trace 329ca15b896d. The user asked for a leave AND a
+    calendar entry in one sentence. The question promised "I'll also block
+    those days out on your calendar", they said yes, the leave was filed -
+    and only then did the write discover there was no Nextcloud session. Their
+    yes had been spent on something that could not happen, and the leave was
+    irreversible by the time they were told. Same shape as BUG-013, which the
+    LMS half of this gate has pre-flighted against since it was written."""
+    questions = []
+    lms, calendar = FakeLms(), FakeNcal(signed_in=False)
+    client = await connected(lms, calendar)
+    try:
+        loop = make_loop(client, calendar, _script(), _yes_recorder(questions))
+        stub_signin(loop, calendar, outcome="times_out")
+        await loop.run(TASK)
+
+        assert len(questions) == 1
+        q = questions[0]
+        assert "I'll also block" not in q, f"promised what it could not do: {q}"
+        assert "can NOT add" in q
+        assert "not signed in to Nextcloud" in q
+        # And it is still a real decision about the leave, with the remedy
+        # named while a yes is still worth something.
+        assert "Sign in there now" in q
+        assert "Confirm? (yes/no)" in q
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_signing_in_during_the_confirmation_still_gets_the_event():
+    """The pause is the remedy, so it has to actually work: the write
+    re-checks rather than trusting the pre-flight's answer."""
+    questions = []
+    lms, calendar = FakeLms(), FakeNcal(signed_in=False)
+    client = await connected(lms, calendar)
+
+    async def sign_in_then_yes(question: str) -> str:
+        questions.append(question)
+        calendar.signed_in = True  # the human signs in while being asked
+        return "yes"
+
+    try:
+        loop = make_loop(client, calendar, _script(), sign_in_then_yes)
+        stub_signin(loop, calendar, outcome="times_out")
+        await loop.run(TASK)
+
+        assert "can NOT add" in questions[0], "the question reflected the session at ask time"
+        assert len(calendar.created) == 1, "but the write saw the new session"
+        assert calendar.created[0]["title"] == "Leave: dentist appointment"
+        assert _payloads(loop)[0]["calendar"]["ok"] is True
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_live_session_still_promises_the_event():
+    questions = []
+    lms, calendar = FakeLms(), FakeNcal(signed_in=True)
+    client = await connected(lms, calendar)
+    try:
+        loop = make_loop(client, calendar, _script(), _yes_recorder(questions))
+        stub_signin(loop, calendar, outcome="already")
+        await loop.run(TASK)
+
+        assert "I'll also block" in questions[0]
+        assert "can NOT add" not in questions[0]
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_broken_calendar_browser_does_not_promise_either():
+    """A browser that raises is not a signed-out one, but for "dare I promise
+    this?" they are the same answer - and the probe must not escape."""
+    class Exploding(FakeNcal):
+        async def is_signed_in_probe(self, timeout_ms: int = 250):
+            raise RuntimeError("target page has been closed")
+
+        async def is_signed_in(self):
+            raise RuntimeError("target page has been closed")
+
+    questions = []
+    lms, calendar = FakeLms(), Exploding()
+    client = await connected(lms, calendar)
+    try:
+        loop = make_loop(client, calendar, _script(), _yes_recorder(questions))
+        await loop.run(TASK)
+
+        assert "I'll also block" not in questions[0]
+        assert _payloads(loop)[0]["ok"] is True, "the leave still goes through"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_missing_calendar_session_opens_the_sign_in():
+    """What the user actually asked for. "apply for leave AND create an event
+    in calendar" used to get the LMS login and never the calendar one - the
+    leave path reported "not signed in" instead of asking (trace
+    329ca15b896d). It must run the same handshake every calendar tool does."""
+    questions = []
+    lms, calendar = FakeLms(), FakeNcal(signed_in=False)
+    client = await connected(lms, calendar)
+    try:
+        loop = make_loop(client, calendar, _script(), _yes_recorder(questions))
+        prompted = stub_signin(loop, calendar, outcome="signs_in")
+        await loop.run(TASK)
+
+        assert prompted, "the human was never asked to sign in to Nextcloud"
+        # And because they signed in, the confirmation can promise the event
+        # rather than apologise for it.
+        assert "I'll also block" in questions[0]
+        assert "can NOT add" not in questions[0]
+        assert len(calendar.created) == 1
+        assert _payloads(loop)[0]["calendar"]["ok"] is True
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_the_leave_flow_waits_less_than_a_calendar_task_would(monkeypatch):
+    """45s, not the 180s a calendar task gets. There the login IS the task and
+    there is nothing to do without it; here the leave proceeds either way, so a
+    user who does not want the calendar entry should not be held for three
+    minutes to say so.
+
+    The env var is cleared rather than set: this pins the value a real run gets
+    with nothing configured, which conftest deliberately overrides for the rest
+    of the suite."""
+    monkeypatch.delenv("LEAVE_CALENDAR_AUTH_TIMEOUT_SECONDS", raising=False)
+    lms, calendar = FakeLms(), FakeNcal(signed_in=False)
+    client = await connected(lms, calendar)
+    try:
+        loop = make_loop(client, calendar, _script(), _yes_recorder([]))
+        waited = []
+
+        async def handshake(timeout_seconds=None):
+            waited.append(timeout_seconds)
+
+        loop._ensure_ncal_authenticated = handshake
+        await loop.run(TASK)
+
+        assert waited == [45], f"leave-flow sign-in waited {waited}, expected [45]"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_the_leave_flow_sign_in_wait_is_configurable(monkeypatch):
+    monkeypatch.setenv("LEAVE_CALENDAR_AUTH_TIMEOUT_SECONDS", "10")
+    lms, calendar = FakeLms(), FakeNcal(signed_in=False)
+    client = await connected(lms, calendar)
+    try:
+        loop = make_loop(client, calendar, _script(), _yes_recorder([]))
+        waited = []
+
+        async def handshake(timeout_seconds=None):
+            waited.append(timeout_seconds)
+
+        loop._ensure_ncal_authenticated = handshake
+        await loop.run(TASK)
+
+        assert waited == [10]
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_the_sign_in_is_asked_before_anything_is_written():
+    """Blocking is free before the write and unacceptable after it. If the
+    prompt came later, the leave would already be filed and the human would be
+    waiting on a question whose answer could no longer change the outcome."""
+    order = []
+    lms, calendar = FakeLms(), FakeNcal(signed_in=False)
+    client = await connected(lms, calendar)
+
+    def record_apply(*a, **k):
+        order.append("leave_filed")
+
+    try:
+        loop = make_loop(client, calendar, _script(), _yes_recorder([]))
+
+        async def handshake(timeout_seconds=None):
+            order.append("sign_in_prompt")
+            calendar.signed_in = True
+
+        loop._ensure_ncal_authenticated = handshake
+        orig = loop.call_mcp
+
+        async def watched(tool, args):
+            if tool == "apply_leave":
+                order.append("leave_filed")
+            return await orig(tool, args)
+
+        loop.call_mcp = watched
+        await loop.run(TASK)
+
+        assert order == ["sign_in_prompt", "leave_filed"], order
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_never_signing_in_still_lets_the_leave_through():
+    """A sign-in the human ignores must not cost them the leave, and must not
+    end the run with a TimeoutError either."""
+    questions = []
+    lms, calendar = FakeLms(), FakeNcal(signed_in=False)
+    client = await connected(lms, calendar)
+    try:
+        loop = make_loop(client, calendar, _script(), _yes_recorder(questions))
+        prompted = stub_signin(loop, calendar, outcome="times_out")
+        await loop.run(TASK)
+
+        assert prompted, "it should still have asked"
+        assert "can NOT add" in questions[0]
+        payload = _payloads(loop)[0]
+        assert payload["ok"] is True, "the leave is not collateral damage"
+        assert payload["request_id"] == 77
+        assert calendar.created == []
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_an_existing_session_is_not_interrupted_by_a_prompt():
+    """The handshake returns immediately when a session is already live, so a
+    signed-in user never sees a login they did not need."""
+    lms, calendar = FakeLms(), FakeNcal(signed_in=True)
+    client = await connected(lms, calendar)
+    try:
+        loop = make_loop(client, calendar, _script(), _yes_recorder([]))
+        seen = []
+
+        async def real_probe_only(timeout_seconds=None):
+            # what _ensure_ncal_authenticated does first: returns before any
+            # navigation or AWAITING_AUTH emit when the session is live
+            if await loop._ncal_session_live():
+                return
+            seen.append("prompted")
+
+        loop._ensure_ncal_authenticated = real_probe_only
+        await loop.run(TASK)
+
+        assert seen == [], "a signed-in user was shown a sign-in prompt"
+        assert len(calendar.created) == 1
     finally:
         await client.aclose()
 

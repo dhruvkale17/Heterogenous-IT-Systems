@@ -1,6 +1,6 @@
 # Defect log
 
-**35 historical defects, each with a recorded root cause and fix.** Regression
+**36 historical defects, each with a recorded root cause and fix.** Regression
 tests remain for capabilities still present in the current architecture. The
 guardrail register in [ARCHITECTURE.md §8.1](ARCHITECTURE.md#81-guardrail-register)
 links retained protections back to the failures that motivated them.
@@ -1605,6 +1605,61 @@ had just watched it happen. The one fact they wanted was buried.
   wordy one.
 
 ---
+
+## BUG-037: the confirmation promised a calendar entry the agent could not write
+
+- **Found:** 2026-08-30 — found in the user's own testing, trace
+  `traces/329ca15b896d.jsonl`
+- **Severity:** High — the human's consent was spent on something that could
+  not happen, and the half that *did* happen is irreversible
+
+### Description
+The user asked, in one sentence, to *"apply for a leave on 3rd september,
+annual leave, reason: doc appointment. And create an event in calendar for this
+leave"*.
+
+The confirmation read *"You're about to apply for 1 working day of ANNUAL leave
+on Thursday, 3 September 2026 — reason: doc appointment. I'll also block those
+days out on your calendar as \"Leave: doc appointment\". Confirm? (yes/no)"*
+They said yes. The leave was filed as request #568. Only then did the calendar
+write check for a Nextcloud session, find none, and report that the entry could
+not be created.
+
+Everything downstream behaved correctly — the leave was not misreported, the
+ledger carried both lines, and the final message said plainly that the calendar
+entry had not been made. That is not the defect. The defect is that the
+question asked *before* the irreversible step made a promise nothing had
+checked, and by the time the promise failed there was no "no" left to give. The
+user had asked for the calendar entry explicitly; being told afterwards to sign
+in and ask again is a worse outcome than being told beforehand, when the leave
+could still have waited.
+
+This is BUG-013 in a new place. The LMS half of this gate has pre-flighted
+against exactly this since it was written — *"asking the human to approve a
+request that then fails ... spends their decision on nothing"* — and the
+calendar half, added later, skipped it.
+
+### Fix
+- **Fixed:** 2026-08-30
+- **Change:** `_ensure_calendar_for_leave` runs the Nextcloud sign-in handshake
+  *before* `_build_apply_confirmation`, and the question is built from the
+  result. The handshake already existed and is what every calendar tool uses —
+  it opens Nextcloud's login in the shared window, emits `awaiting_auth` and
+  waits — but the leave path had never called it, so a task that asked for a
+  leave *and* a calendar entry got the LMS login and never the calendar one.
+  It reported "not signed in" where it should have offered a way to sign in.
+  With a session it promises the event as before; without one it says it can
+  NOT add it, names the remedy, and still asks about the leave on its own
+  terms.
+- **The pause is the remedy, so the write re-checks.** The confirmation tells
+  the user to sign in while it is waiting for their answer, which is only
+  useful if signing in then actually works — so the write path keeps its own
+  probe rather than trusting the pre-flight's verdict. Pinned by
+  `test_signing_in_during_the_confirmation_still_gets_the_event`.
+- **A broken browser and a signed-out one give the same answer here.** For
+  "dare I promise this?" they are the same, so the probe never raises. The
+  write path keeps the distinction, because there it changes what the user is
+  told afterwards.
 
 ## BUG-036: `half_day="False"` was read as a half-day, so the user could not apply for a full day
 
