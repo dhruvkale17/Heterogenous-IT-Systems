@@ -105,11 +105,13 @@ What's on my calendar this week?
 Move my client lunch to next Wednesday
 ```
 
-Applying for leave writes to both systems: once the request goes through, an all-day
-event titled `Leave: <your reason>` is added to your calendar for the same days. The
-confirmation names the event before anything happens, so one yes covers both. If the
-calendar cannot be reached the leave still stands, and you are told plainly that the
-event was not added.
+Applying for leave writes to both systems: once the request goes through, you are
+offered an all-day event titled `Leave: <your reason>` on your calendar for the same
+days. That is a second, separate question, asked only after the leave is really filed
+- so nothing is promised before it can be delivered. Answering no leaves the leave
+exactly as filed. If the calendar cannot be reached the leave still stands, and you
+are told plainly that the event was not added. Cancelling a leave likewise offers to
+take the day back off the calendar.
 
 When a task needs a system you are not signed in to, a browser window opens at that
 system's login page and the run pauses until you authenticate. This is deliberate —
@@ -143,8 +145,20 @@ idle) and are enforced server-side — see §9.2.
 > against the live application rather than mocking it. That is the point of them: if
 > they pass, the tools genuinely work.
 
-Roughly 240 tests: business rules, every agent guardrail, date handling, the manager
+304 tests: business rules, every agent guardrail, date handling, the manager
 approval verbs, the calendar gates, and approved leave reaching the calendar.
+
+A full run drives a real browser and takes about five minutes, opening Chromium
+windows as it goes. To check the logic without that, run the suites that need no
+browser - they finish in about a second:
+
+```bash
+.venv/bin/python3 -m pytest tests/test_dates.py tests/test_date_anchors.py \
+  tests/test_weekday_check.py tests/test_reason_grounding.py \
+  tests/test_error_explanations.py tests/test_arg_coercion.py \
+  tests/test_conversation_memory.py tests/test_leave_calendar_sync.py \
+  tests/test_mcp_architecture.py lms/tests -q
+```
 
 ---
 
