@@ -608,7 +608,7 @@ async def test_reject_leave_requires_a_note_in_its_schema():
     copy in prompt.py to drift from it.
     """
     from agent.mcp_client import McpToolClient
-    from lms.mcp_browser_server import build_server
+    from lms.browser_mcp_server import build_server
 
     client = McpToolClient()
     try:

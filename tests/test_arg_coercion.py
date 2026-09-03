@@ -13,7 +13,7 @@ import pytest
 from agent.prompt import coerce_args
 
 # The shape pydantic generates for `half_day: Optional[bool] = None`, which is
-# what `lms/mcp_browser_server.py` advertises over MCP. Copied from a live
+# what `lms/browser_mcp_server.py` advertises over MCP. Copied from a live
 # `list_tools` response rather than hand-written, so the test fails if the
 # real schema shape ever changes.
 MCP_APPLY_SCHEMA = [

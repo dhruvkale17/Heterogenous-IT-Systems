@@ -1,12 +1,12 @@
 """MCP server exposing the Leave Management System to agents over MCP.
 
-Deliberately separate from `lms/mcp_server.py`, which reaches the same
+Deliberately separate from `lms/direct_mcp_server.py`, which reaches the same
 operations by talking to the database directly. Both exist on purpose:
 
 | module              | route to the system      | represents                  |
 |---------------------|--------------------------|-----------------------------|
 | `mcp_server.py`     | SQLModel session → SQLite| the conventional integration|
-| `mcp_browser_server.py` | Playwright → rendered React UI | agent runtime |
+| `browser_mcp_server.py` | Playwright → rendered React UI | agent runtime |
 
 Keeping them side by side is the comparison the project is about, and it is
 why this file was added rather than the other one rewritten.
@@ -108,7 +108,7 @@ def build_server(page: Page, name: str = "leave-management-browser") -> MCPServe
     # (agent/loop.py), not here: consent is a property of a conversation with a
     # person, and this server has no person to ask. A different MCP client
     # calling these takes on that responsibility itself - exactly as it already
-    # does for lms/mcp_server.py.
+    # does for lms/direct_mcp_server.py.
 
     @server.tool()
     async def apply_leave(

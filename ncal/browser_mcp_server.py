@@ -5,7 +5,7 @@ One persistent
 `NextcloudBrowser` shared across every tool call for the life of this
 process (lazily started on first use), because a browser session can't be
 recreated per call the way a stateless DB session can (see
-`lms/mcp_server.py` for that contrasting case).
+`lms/direct_mcp_server.py` for that contrasting case).
 
 Auth note: an MCP tool call is a synchronous request/response a client may
 time out on, so this never blocks for minutes waiting for a human to sign
@@ -14,7 +14,7 @@ returns immediately and asks the caller to retry after signing in in the
 visible browser window.
 
 Run it:
-    .venv/bin/python -m ncal.mcp_server
+    .venv/bin/python -m ncal.browser_mcp_server
 """
 
 from __future__ import annotations

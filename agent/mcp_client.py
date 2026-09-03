@@ -6,7 +6,7 @@ Python function the loop happens to import. That matters for three reasons:
 
 1. **Tools are discovered, not hand-registered.** The dispatch table that used
    to live in `loop.py` was written three times over (JSON schema, if/elif
-   branch, gate method) and drifted: `ncal/mcp_server.py` was missing
+   branch, gate method) and drifted: `ncal/browser_mcp_server.py` was missing
    `delete_event` for two days because nobody updated the third copy.
 2. **Adding a system stops meaning "edit the core".** A new system is a new
    server registered here; the loop does not change.

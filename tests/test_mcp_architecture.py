@@ -17,9 +17,9 @@ from agent.events import EventEmitter
 from agent.loop import AgentLoop
 from agent.mcp_client import McpToolClient, McpUnavailableError
 from agent.prompt import AGENT_LOCAL_TOOL_NAMES, schemas_for_role
-from lms.mcp_browser_server import build_server as build_lms_server
+from lms.browser_mcp_server import build_server as build_lms_server
 from mcp.server.mcpserver import MCPServer
-from ncal.mcp_server import build_server as build_calendar_server
+from ncal.browser_mcp_server import build_server as build_calendar_server
 
 SCRATCH = Path(__file__).parent / "_scratch"
 
@@ -141,7 +141,7 @@ async def test_connects_to_two_servers_and_routes_by_owner():
 @pytest.mark.asyncio
 async def test_schemas_are_converted_from_what_servers_advertise():
     """The schema the model sees must come from discovery, not from a list
-    maintained by hand - that duplication is what let ncal/mcp_server.py sit
+    maintained by hand - that duplication is what let ncal/browser_mcp_server.py sit
     two tools behind its own browser layer for days."""
     client = await connected(calendar=FakeNcal())
     try:
@@ -184,7 +184,7 @@ def test_target_system_runtime_has_no_direct_request_client():
     runtime_files = [
         root / "agent" / "browser.py",
         root / "agent" / "server.py",
-        root / "lms" / "mcp_browser_server.py",
+        root / "lms" / "browser_mcp_server.py",
         root / "ncal" / "browser.py",
     ]
     forbidden = (

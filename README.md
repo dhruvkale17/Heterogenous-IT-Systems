@@ -169,21 +169,88 @@ Both `lms/` and `ncal/` also ship an **MCP server**, exposing their operations a
 tools any [Model Context Protocol](https://modelcontextprotocol.io) client can call:
 
 ```bash
-.venv/bin/python -m lms.mcp_server     # 10 tools: balances, apply, cancel, approve …
-.venv/bin/python -m ncal.mcp_server    # 2 tools: list_events, create_event
+.venv/bin/python -m lms.direct_mcp_server     # 10 tools: balances, apply, cancel, approve …
+.venv/bin/python -m ncal.browser_mcp_server    # 2 tools: list_events, create_event
 ```
 
-These are **not** part of `./run.sh` and the agent never calls them — an MCP client
-launches them itself. They exist as the deliberate counterpart to the browser agent:
+Neither is started by `./run.sh`; an MCP client launches them itself. The agent never
+connects to `lms/direct_mcp_server.py` — that one exists as the deliberate counterpart to the
+browser approach. It does, however, use the calendar tools, by importing
+`ncal.browser_mcp_server`'s `build_server()` and running it in-process rather than as a
+separate process.
 
 | | how it reaches the system | |
 |---|---|---|
-| `lms/mcp_server.py` | **directly against the database** | the conventional integration |
+| `lms/direct_mcp_server.py` | **directly against the database** | the conventional integration |
 | `agent/` | **through the real browser UI** | this project's approach |
 
 Comparing the two is much of the point: the MCP route is faster and simpler but needs
 a purpose-built integration for every system, while the browser route works against
 any application a human can use, including ones with no API at all.
+
+### Running them yourself
+
+Neither server needs to be launched by hand to run this project — `./run.sh` starts
+nothing here. Skip this section unless you want to drive these systems from your own
+MCP client.
+
+The two files differ in an important way. `ncal/browser_mcp_server.py` is dual-purpose: the
+agent imports its `build_server()` and runs the calendar tools **in-process**
+(`agent/server.py`), and `python -m ncal.browser_mcp_server` is a second, standalone way into
+the same tools. `lms/direct_mcp_server.py` has only the standalone mode — the agent must never
+connect to it, since reaching leave management without a browser would contradict the
+whole design (see ARCHITECTURE.md, ADR-001).
+
+They speak MCP over stdio, so there is nothing to visit in a browser: a client launches
+the process and talks to it over stdin/stdout. Running one by hand just confirms it
+starts (Ctrl-C to stop):
+
+```bash
+.venv/bin/python -m lms.direct_mcp_server      # leave management, straight to SQLite
+.venv/bin/python -m ncal.browser_mcp_server     # Nextcloud Calendar, via Playwright
+```
+
+To use them for real, register them with an MCP client. The configuration is the same
+shape for every client — a command, its arguments, and the environment it needs:
+
+```json
+{
+  "mcpServers": {
+    "leave-management": {
+      "command": "/absolute/path/to/repo/.venv/bin/python",
+      "args": ["-m", "lms.direct_mcp_server"],
+      "env": {
+        "PYTHONPATH": "/absolute/path/to/repo",
+        "LMS_DB_URL": "sqlite:////absolute/path/to/repo/lms.db"
+      }
+    },
+    "nextcloud-calendar": {
+      "command": "/absolute/path/to/repo/.venv/bin/python",
+      "args": ["-m", "ncal.browser_mcp_server"],
+      "env": {
+        "PYTHONPATH": "/absolute/path/to/repo",
+        "NEXTCLOUD_URL": "http://localhost:8080"
+      }
+    }
+  }
+}
+```
+
+Use absolute paths throughout — the client launches the process itself, from a working
+directory you do not control, so relative paths and a plain `python` will both fail.
+`PYTHONPATH` must point at the repository root for `lms.` and `ncal.` to import. Note the
+four slashes in `sqlite:////...`: three belong to the URL scheme and the fourth begins the
+absolute path. Seed the database first (`./run.sh` does this) or the tools will return
+empty results against an empty schema.
+
+The calendar server drives a real Chromium profile at `NCAL_CHROME_PROFILE_DIR` and
+expects you to have signed in to Nextcloud there yourself, exactly as the agent does.
+
+Two caveats worth stating plainly. The LMS tools take an explicit `user_id` argument
+because MCP has no browser and therefore no session cookie — any client can pass any id
+and act as that user, which is fine for a local prototype and wrong for anything real.
+And these tools reach the database directly, bypassing the browser, so a client using
+them is *not* exercising the property this project is about.
 
 ## Documentation
 

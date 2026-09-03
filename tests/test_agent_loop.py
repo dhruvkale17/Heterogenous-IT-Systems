@@ -1513,8 +1513,8 @@ async def test_asking_the_user_for_a_reason_grounds_the_retry(authed_page):
 
 async def connect_mcp(page, ncal):
     from agent.mcp_client import McpToolClient
-    from lms.mcp_browser_server import build_server as build_lms_server
-    from ncal.mcp_server import build_server as build_calendar_server
+    from lms.browser_mcp_server import build_server as build_lms_server
+    from ncal.browser_mcp_server import build_server as build_calendar_server
 
     client = McpToolClient()
     await client.connect_in_process("leave-management", build_lms_server(page))

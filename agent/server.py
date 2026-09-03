@@ -26,9 +26,9 @@ from playwright.async_api import Browser, async_playwright
 
 load_dotenv()
 
-from lms.mcp_browser_server import build_server as build_lms_server  # noqa: E402
+from lms.browser_mcp_server import build_server as build_lms_server  # noqa: E402
 from ncal.browser import NextcloudBrowser  # noqa: E402
-from ncal.mcp_server import build_server as build_calendar_server  # noqa: E402
+from ncal.browser_mcp_server import build_server as build_calendar_server  # noqa: E402
 
 from .browser import AgentBrowser, AuthTimeoutError  # noqa: E402
 from .events import AUTH_OK, AWAITING_AUTH, ERROR, USER_MESSAGE, EventEmitter  # noqa: E402

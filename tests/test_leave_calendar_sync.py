@@ -27,7 +27,7 @@ from agent.events import EventEmitter
 from agent.loop import AgentLoop, _event_when, _leave_event_title
 from agent.mcp_client import McpToolClient
 from mcp.server.mcpserver import MCPServer
-from ncal.mcp_server import build_server as build_calendar_server
+from ncal.browser_mcp_server import build_server as build_calendar_server
 
 from tests.test_mcp_architecture import FakePage, ScriptedLLM, tool_call
 

@@ -9,7 +9,7 @@ therefore no session cookie. That is fine for a local prototype and wrong for
 production, where each client would carry a real token instead.
 
 Run it:
-    .venv/bin/python -m lms.mcp_server
+    .venv/bin/python -m lms.direct_mcp_server
 """
 
 from __future__ import annotations

@@ -105,7 +105,7 @@ application, and exercises the same validation and code paths a real user hits.
 *Consequence.* Slower and more brittle than an API call. Selector fragility becomes
 a first-class engineering concern, addressed by [ADR-005](#adr-005).
 
-> `lms/mcp_server.py` deliberately implements the opposite approach — direct
+> `lms/direct_mcp_server.py` deliberately implements the opposite approach — direct
 > database access exposed over MCP — so the two integration styles can be compared
 > within one codebase.
 
@@ -298,9 +298,9 @@ for a system that genuinely warrants process isolation, with nothing above chang
 
 | Module | Reaches its system via | Used by the agent? |
 |---|---|---|
-| `lms/mcp_browser_server.py` | **Playwright → rendered LMS web UI** | **Yes** — this is the runtime path |
-| `ncal/mcp_server.py` (`build_server`) | **Playwright → Nextcloud** | **Yes** |
-| `lms/mcp_server.py` | SQLModel → SQLite, no browser | **No** — kept deliberately as the conventional-integration counterpart, and as an interface for external MCP clients. The agent must never connect to it, or leave management would stop being browser-driven and contradict ADR-001. |
+| `lms/browser_mcp_server.py` | **Playwright → rendered LMS web UI** | **Yes** — this is the runtime path |
+| `ncal/browser_mcp_server.py` (`build_server`) | **Playwright → Nextcloud** | **Yes** |
+| `lms/direct_mcp_server.py` | SQLModel → SQLite, no browser | **No** — kept deliberately as the conventional-integration counterpart, and as an interface for external MCP clients. The agent must never connect to it, or leave management would stop being browser-driven and contradict ADR-001. |
 
 Servers are independent of one another. The agent exposes no locally defined LMS,
 calendar, or cross-system orchestration tool: every system capability offered to
@@ -724,6 +724,6 @@ and roughly 900 reasoning tokens per call regardless of task complexity.
 | **Grounding** | Requiring user-supplied text (a reason, a title) to trace to the user's own words |
 | **Guardrail (GR-nn)** | A safety property enforced in code ([§8.1](#81-guardrail-register)) |
 | **Ledger** | Record of what actually happened, built from tool results rather than model claims |
-| **MCP** | Model Context Protocol — the interface `lms/mcp_server.py` and `ncal/mcp_server.py` expose |
+| **MCP** | Model Context Protocol — the interface `lms/direct_mcp_server.py` and `ncal/browser_mcp_server.py` expose |
 | **Run** | One task, from user request to `finish`; one trace file |
 | **Verb** | A high-level tool the model may call ([§6](#6-interface-contract-the-tool-catalogue)) |
