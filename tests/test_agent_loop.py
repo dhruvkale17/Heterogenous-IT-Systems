@@ -402,6 +402,41 @@ def _next_weekday_on_or_after(start: date, weekday: int) -> date:
     return day
 
 
+def _days_already_taken() -> set:
+    """Every day a live request already covers, read from the database.
+
+    The overlap rule counts pending and approved alike, so a request left
+    behind by an earlier run makes its dates unbookable for the next one -
+    and the resulting OVERLAP failure looks exactly like a product bug. The
+    `reserved` window in `_bookable_days` covers the *seeded* demo history,
+    which is known in advance; this covers whatever has accumulated since,
+    which is not. `_cleanup` in test_approvals.py guards the same hazard from
+    the other side (BUG-009), but only for requests that test created: a run
+    that dies before its teardown still leaves rows behind, and only reading
+    the database can see those.
+    """
+    from sqlmodel import Session, select
+
+    from lms.app.models import LeaveRequest, LeaveStatus, engine
+
+    taken = set()
+    with Session(engine) as session:
+        live = session.exec(
+            select(LeaveRequest).where(
+                LeaveRequest.status.in_([LeaveStatus.pending, LeaveStatus.approved])
+            )
+        ).all()
+        for request in live:
+            day = request.start_date
+            while day <= request.end_date:
+                taken.add(day)
+                day += timedelta(days=1)
+    return taken
+
+
+_BOOKABLE_DAYS: list = []
+
+
 def _bookable_days() -> list:
     """Every day this year that a leave request could actually be booked on.
 
@@ -409,8 +444,19 @@ def _bookable_days() -> list:
     January fails with "No allocation exists for <next year>" - a fixture
     problem that looks exactly like a product bug. Building the list once,
     bounded by 31 December, makes that impossible regardless of how far into
-    the year "today" has moved. Seeded demo requests are skipped too.
+    the year "today" has moved. Seeded demo requests are skipped too, as are
+    days already taken by requests an earlier run left behind.
+
+    The list is computed once per session and cached. Tests book days as they
+    run, so recomputing would shrink the list mid-run and slide every slot's
+    date sideways - two tests that asked for different slots could then land
+    on the same day, which is the precise collision the slots exist to
+    prevent.
     """
+    global _BOOKABLE_DAYS
+    if _BOOKABLE_DAYS:
+        return _BOOKABLE_DAYS
+
     from lms.app.seed import _holidays_for
 
     today = date.today()
@@ -418,14 +464,21 @@ def _bookable_days() -> list:
     # The seeded history: an approved trip at +40..+46 and a pending day at
     # +14. Leave a wide berth so no test collides with demo data.
     reserved = {today + timedelta(days=n) for n in range(10, 50)}
+    taken = _days_already_taken()
 
     days = []
     day = today + timedelta(days=55)
     end_of_year = date(today.year, 12, 31)
     while day <= end_of_year:
-        if day.weekday() < 5 and day not in holidays and day not in reserved:
+        if (
+            day.weekday() < 5
+            and day not in holidays
+            and day not in reserved
+            and day not in taken
+        ):
             days.append(day)
         day += timedelta(days=1)
+    _BOOKABLE_DAYS = days
     return days
 
 
