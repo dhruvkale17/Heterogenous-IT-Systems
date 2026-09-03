@@ -96,6 +96,9 @@ def _missing_apply_fields(args: Dict[str, Any]) -> list[str]:
 _CALENDAR_TOOLS = {"list_events", "create_event", "delete_event"}
 
 LEAVE_STATUSES = ("pending", "approved", "rejected", "cancelled")
+# Not a stored status but a real question: the requests that still stand. The
+# browser tool resolves it; the loop only has to stop calling it invalid.
+LEAVE_STATUS_FILTERS = ("active",) + LEAVE_STATUSES
 
 # Ways a model spells "no filter" when it should have omitted the field or
 # sent JSON null. "None" is Python's repr leaking through the model's own
@@ -123,10 +126,10 @@ def _normalize_status_filter(raw: Any) -> tuple:
     text = str(raw).strip()
     if text.lower() in _NULLISH_FILTERS:
         return None, None
-    if text.lower() in LEAVE_STATUSES:
+    if text.lower() in LEAVE_STATUS_FILTERS:
         return text.lower(), None
     return None, (
-        f"'{raw}' is not a leave status. Use one of {', '.join(LEAVE_STATUSES)}, or omit "
+        f"'{raw}' is not a leave status. Use one of {', '.join(LEAVE_STATUS_FILTERS)}, or omit "
         "the field entirely to list every request. Nothing was read - do not treat this "
         "as an empty list."
     )
@@ -234,7 +237,9 @@ def _calendar_note(calendar: Dict[str, Any]) -> str:
     make (BUG-018), so that case is sent to verify instead.
     """
     if calendar.get("ok"):
-        return str(calendar.get("message") or "The calendar event was created.")
+        # declined / nothing_to_remove / already_present all carry their own
+        # sentence and are not failures - the message says what happened.
+        return str(calendar.get("message") or "The calendar entry was updated.")
 
     detail = calendar.get("error") or calendar.get("message") or "unknown reason"
     if calendar.get("may_have_been_created"):
@@ -469,6 +474,12 @@ class AgentLoop:
         # the one exception.
         self._event_preconfirmed: set = set()
         self._events_created: set = set()
+        # How many times each event has failed BEFORE the write. "Retry is
+        # safe" and "retry is worth it" are different claims, and only the
+        # first was being made: a create_event that cannot find its button
+        # fails identically every time, and a model told it may retry did so
+        # four times at 32s each (trace 4acd1d16c8fd).
+        self._event_failures: Dict[tuple, int] = {}
         # Deletions get the same treatment (BUG-028). Unlike a create, a
         # failed delete is never ambiguous: delete_event reads the day back,
         # so "still there" is established fact rather than a maybe. That makes
@@ -540,7 +551,35 @@ class AgentLoop:
         reply = await self._ask(question)
         return _classify_confirmation_reply(reply), reply
 
-    async def run(self, task: str) -> str:
+    async def run(
+        self,
+        task: str,
+        history: Optional[list] = None,
+        prior_user_texts: Optional[list] = None,
+    ) -> str:
+        """Run one task to completion and return the text shown to the user.
+
+        `history` is what the human and the agent already said to each other on
+        this connection - one user message and one answer per previous task,
+        not the full transcript of each. A follow-up like "now add it to my
+        calendar" is meaningless without it, and this agent was rebuilding the
+        message list from scratch every task, so the model had no idea what
+        "it" was and asked for every detail again.
+
+        A digest rather than a replay, for two reasons. Tool results are the
+        bulk of a transcript and the least reusable part of it - the answer
+        already carries the request id and the dates. And an assistant message
+        holding tool_calls is only valid alongside the tool messages that
+        answer it, so trimming a replayed transcript to fit a budget risks
+        sending the provider a broken pair; whole (user, answer) couples cannot
+        break that way.
+
+        `prior_user_texts` carries every word the human has actually typed on
+        this connection, which is separate from the digest because the
+        grounding gate (BUG-015) needs their literal wording. A reason given
+        one task ago is still the user's own words, and rejecting it as
+        invented is exactly the "it asks me everything again" complaint.
+        """
         system_prompt = prompt_mod.build_system_prompt(date.today(), self.user_name, self.user_role)
         # An employee is never shown the manager tools at all (the dispatch
         # gate refuses them regardless - this only keeps them out of sight).
@@ -557,8 +596,12 @@ class AgentLoop:
         # not exist, which tells the user nothing and invites a retry.
         known_schemas = schemas_for_role("manager", discovered)
         tool_schemas = schemas_for_role(self.user_role, discovered)
+        # The system prompt is rebuilt every task rather than carried: it holds
+        # today's date anchors, and a conversation that crosses midnight must
+        # not keep yesterday's.
         messages: list[Dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
+            *(history or []),
             {"role": "user", "content": task},
         ]
 
@@ -584,7 +627,7 @@ class AgentLoop:
         # `last_user_text` is a view onto the end of this list - the reason on
         # a leave request must be traceable to one of these entries, not
         # invented by the model (BUG-015).
-        self.user_texts = [task]
+        self.user_texts = [*(prior_user_texts or []), task]
 
         while step < self.max_steps:
             try:
@@ -789,7 +832,13 @@ class AgentLoop:
                 # then there IS a discrepancy for the user to see - the leave
                 # is filed and their calendar does not show it.
                 calendar = result.get("calendar") or {}
-                if calendar.get("ok"):
+                if (calendar.get("declined") or calendar.get("nothing_to_remove")
+                        or calendar.get("unclear")):
+                    # Nothing happened on the calendar and nothing was meant
+                    # to. A ledger of verified actions should not carry a line
+                    # about an action nobody took.
+                    pass
+                elif calendar.get("ok"):
                     line += f" Calendar: {calendar.get('message')}"
                 elif calendar:
                     self.mutation_log.append(line)
@@ -853,6 +902,18 @@ class AgentLoop:
             request_id = args.get("request_id")
             if result.get("ok"):
                 line = f"Cancelled request #{request_id} - succeeded."
+                calendar = result.get("calendar") or {}
+                if (calendar.get("declined") or calendar.get("nothing_to_remove")
+                        or calendar.get("unclear")):
+                    pass
+                elif calendar.get("ok"):
+                    line += f" Calendar: {calendar.get('message')}"
+                elif calendar:
+                    self.mutation_log.append(line)
+                    line = (
+                        "Calendar entry for that leave was NOT removed: "
+                        f"{calendar.get('error') or calendar.get('message') or 'unknown reason'}"
+                    )
             else:
                 reason = result.get("message") or result.get("error") or "unknown reason"
                 line = f"Cancel request #{request_id} did NOT complete: {reason}"
@@ -988,7 +1049,7 @@ class AgentLoop:
             # user afterwards.
             return False
 
-    async def _ensure_calendar_for_leave(self) -> bool:
+    async def _ensure_calendar_for_leave(self) -> Optional[str]:
         """Get a Nextcloud session for the leave's calendar event, asking the
         human to sign in if there isn't one.
 
@@ -1010,9 +1071,15 @@ class AgentLoop:
         here the leave proceeds either way, so a user who does not want the
         calendar entry should not be held for three minutes to say so.
 
+        Returns None when the calendar is usable, otherwise the reason it is
+        not - phrased for a person, because it is read back to them. A blanket
+        boolean made a dead browser and a declined login indistinguishable, and
+        both then reported "not signed in to Nextcloud", which is a guess
+        dressed as a fact in one of the two cases.
+
         Never raises. A timeout or a broken browser is not a reason to lose a
-        leave application that has not happened yet; it just means the
-        confirmation below has to say the calendar entry is not coming.
+        leave that is already filed; it only means the calendar half did not
+        happen and has to be reported as such.
 
         Anything that is NOT a timeout is still swallowed - the leave must
         survive it - but it is emitted first. A blanket silent catch here made
@@ -1026,10 +1093,10 @@ class AgentLoop:
             await self._ensure_ncal_authenticated(
                 timeout_seconds=int(os.getenv("LEAVE_CALENDAR_AUTH_TIMEOUT_SECONDS", "45"))
             )
-            return True
+            return None
         except TimeoutError:
             # The expected outcome: they were asked and did not sign in.
-            return False
+            return "you are not signed in to Nextcloud"
         except Exception as exc:
             await self.emitter.emit(
                 ERROR,
@@ -1041,7 +1108,7 @@ class AgentLoop:
                     )
                 },
             )
-            return False
+            return f"the calendar could not be reached ({type(exc).__name__}: {exc})"
 
     async def _ensure_ncal_authenticated(self, timeout_seconds: Optional[int] = None) -> None:
         """Put the shared browser on a verified Calendar page before a tool.
@@ -1071,14 +1138,8 @@ class AgentLoop:
 
         if timeout_seconds is None:
             timeout_seconds = int(os.getenv("AUTH_TIMEOUT_SECONDS", "180"))
-        if "/login" not in self.page.url:
-            # A failed /apps/calendar navigation can be a bare 401 rather than
-            # a redirect.  Open the real login UI explicitly, preserving the
-            # intended destination so a successful login returns to Calendar.
-            await self.page.goto(
-                f"{self.ncal.base_url}/login?redirect_url=%2Fapps%2Fcalendar",
-                wait_until="domcontentloaded",
-            )
+
+        await self.ncal.open_login()
         await self.emitter.emit(
             AWAITING_AUTH,
             {
@@ -1089,28 +1150,10 @@ class AgentLoop:
                 "timeout_seconds": timeout_seconds,
             },
         )
-
-        deadline = time.monotonic() + timeout_seconds
-        while time.monotonic() < deadline:
-            # Never navigate while the human is on the login form.  That was
-            # the cause of the old "page keeps reloading itself" failure.
-            if await self.ncal.is_signed_in_probe():
-                await self.emitter.emit(AUTH_OK, {"system": "Nextcloud Calendar"})
-                self._ncal_authed = True
-                return
-
-            # Successful login can land on Files/Dashboard instead of the
-            # redirect target.  Once the browser has left the login route,
-            # navigate to Calendar once and verify its visible grid.  If it is
-            # already on Calendar but still rendering, leave it alone so the
-            # grid gets a chance to settle rather than reloading every poll.
-            current_url = self.page.url
-            if "/login" not in current_url and "/apps/calendar" not in current_url:
-                if await self.ncal.is_signed_in():
-                    await self.emitter.emit(AUTH_OK, {"system": "Nextcloud Calendar"})
-                    self._ncal_authed = True
-                    return
-            await asyncio.sleep(0.5)
+        if await self.ncal.wait_until_signed_in(timeout_seconds):
+            await self.emitter.emit(AUTH_OK, {"system": "Nextcloud Calendar"})
+            self._ncal_authed = True
+            return
 
         raise TimeoutError(f"No successful Nextcloud sign-in detected within {timeout_seconds}s.")
 
@@ -1293,7 +1336,19 @@ class AgentLoop:
         )
         verdict, reply = await self._confirm(question)
         if verdict == "yes":
-            return await self.call_mcp("cancel_leave", {"request_id": request_id})
+            cancelled = await self.call_mcp("cancel_leave", {"request_id": request_id})
+            if cancelled.get("ok"):
+                # The day is no longer taken, so the calendar should stop
+                # saying it is. Asked rather than assumed, and symmetric with
+                # what applying a leave offers.
+                calendar = await self._offer_calendar_release(match)
+                cancelled = dict(cancelled)
+                cancelled["calendar"] = calendar
+                cancelled["message"] = (
+                    f"{str(cancelled.get('message') or '').strip()} "
+                    f"{_calendar_note(calendar)}"
+                ).strip()
+            return cancelled
         if verdict == "no":
             return {"ok": False, "message": "Cancellation aborted: user did not confirm."}
         # BUG-006: not a plain yes/no - surface the actual reply instead
@@ -1430,18 +1485,35 @@ class AgentLoop:
                     ),
                 }
             self._event_preconfirmed.add(sig)
+            self._event_failures[sig] = self._event_failures.get(sig, 0) + 1
+            if self._event_failures[sig] >= 2:
+                # Twice with the same details is not bad luck, it is a
+                # deterministic failure, and each further attempt costs the
+                # user another timeout to learn nothing.
+                return {
+                    **result,
+                    "give_up": True,
+                    "message": (
+                        f"This has now failed {self._event_failures[sig]} times with the same "
+                        "details and the same error, so it is not a transient glitch. Do NOT "
+                        "call create_event again. Tell the user plainly that the calendar "
+                        "entry could not be created, quote the error above, and finish."
+                    ),
+                }
             return {
                 **result,
                 "message": (
                     "Nothing was created - this failed before anything was written. You may "
-                    "call create_event again with the SAME details to retry; the user's "
-                    "confirmation still stands, so they will not be asked again."
+                    "call create_event again ONCE with the SAME details to retry; the user's "
+                    "confirmation still stands, so they will not be asked again. If it fails "
+                    "again, stop and tell the user."
                 ),
             }
 
         if result.get("ok"):
             self._events_created.add(sig)
             self._event_preconfirmed.discard(sig)
+            self._event_failures.pop(sig, None)
         return result
 
     async def _create_event_with_gate(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1573,7 +1645,7 @@ class AgentLoop:
             ),
         }
 
-    async def _block_out_leave_on_calendar(
+    async def _offer_calendar_block(
         self,
         *,
         leave_type: str,
@@ -1583,29 +1655,19 @@ class AgentLoop:
         reason: str,
         request_id: Any = None,
     ) -> Dict[str, Any]:
-        """Put an all-day "Leave: <reason>" event on the calendar for a leave
-        request that has just been filed.
+        """Offer to block the day out, and do it only if the human says yes.
 
-        Runs in the loop rather than being left to the model, for the reason
-        every other write in this file is: a promise the confirmation made to
-        the human has to be kept by code, not by a 7B model remembering to
-        make a second tool call. The user approved one thing - time off, and
-        the day blocked out - so it happens as one act.
+        The calendar write is its own decision, asked once the leave is
+        actually filed. An earlier version folded it into the leave's own
+        confirmation - one yes for both - which read well but coupled two
+        writes to two different systems to a single answer, and made the
+        question promise something that could then fail (BUG-037).
 
-        Three properties this must have, in order of how badly getting them
-        wrong would hurt:
-
-        1. **It cannot undo the leave.** The request is already filed and
-           irreversible from here. Every failure below therefore comes back as
-           a report, never an exception - a raised error would surface to the
-           user as "applying your leave failed", which would be a lie.
-        2. **It cannot block.** `_ensure_ncal_authenticated` would sit for up
-           to three minutes waiting for a human to sign in to Nextcloud, in
-           the middle of a conversation whose actual task is already done.
-           A live-session probe, then an honest "not added", is the trade.
-        3. **It cannot invent.** The title is the user's own reason, already
-           grounded by the caller's gate - the same words that went onto the
-           leave record.
+        Asking here costs nothing that matters. The calendar entry is not
+        urgent and not irreversible-by-omission: a "no" leaves the leave
+        exactly as filed, and the user can ask for the entry later. What it
+        buys is that the question is asked at the moment it can be acted on,
+        so it never promises a session it does not have.
         """
         title = _leave_event_title(reason, half_day)
         sig = _event_signature(
@@ -1623,31 +1685,60 @@ class AgentLoop:
                 "message": f'"{title}" was already on the calendar from earlier in this task.',
             }
 
-        try:
-            live = await self._ncal_session_live()
-        except Exception as exc:  # a broken browser must not rewrite history
-            live, auth_required = False, False
-            why = f"the calendar could not be reached ({type(exc).__name__}: {exc})"
-            remedy = ""
-        else:
-            auth_required = not live
-            why = "you are not signed in to Nextcloud"
-            # The one failure the user can actually do something about, so it
-            # says what: the model relays this text, and "not signed in" on
-            # its own leaves them to work out the rest.
-            remedy = (
-                f' Sign in to Nextcloud in the browser window and ask me to add "{title}" '
-                "to your calendar."
-            )
+        verdict, reply = await self._confirm(
+            f"That leave is applied. Shall I also block "
+            f"{format_range(start_str, end_str)} out on your calendar as "
+            f'"{title}"? (yes/no - or tell me the times if you would rather block '
+            "only part of the day.)"
+        )
+        if verdict == "no":
+            # Not a failure. The leave stands; the user simply did not want a
+            # calendar entry, and saying so is the whole point of asking.
+            return {
+                "ok": True,
+                "declined": True,
+                "title": title,
+                "user_reply": reply,
+                "message": (
+                    f'No calendar entry was created - the user answered "{reply}". The leave '
+                    "itself is filed and unaffected. Do not create it anyway; if they change "
+                    "their mind they will ask."
+                ),
+            }
+        if verdict != "yes":
+            # BUG-006, in a new place. "yes but from 9 am to 1 pm" is a yes with
+            # a correction attached, and reading it as a no threw away both
+            # halves: the user got no entry at all and was told they had
+            # declined one (trace 223200e8de09). Even "yes please" classifies
+            # as unclear. So the reply goes to the model verbatim, exactly as
+            # apply_leave and cancel_leave have done since BUG-006, instead of
+            # this code guessing which way they meant it.
+            return {
+                "ok": True,
+                "unclear": True,
+                "title": title,
+                "user_reply": reply,
+                "message": (
+                    f"No calendar entry has been created yet - the user did not give a plain "
+                    f'yes or no, they replied: "{reply}". The leave itself is filed and '
+                    "unaffected, so nothing is at stake here. Read their reply: if they want "
+                    "the entry but with different times or a different title, call "
+                    f'create_event with exactly what they asked for (title "{title}" on '
+                    f"{start_str}, all_day=true for the whole day, or start_time and end_time "
+                    "in 24-hour HH:MM for part of it). If they were declining, leave it alone. "
+                    "If you genuinely cannot tell, call ask_user."
+                ),
+            }
 
-        if not live:
+        blocked = await self._ensure_calendar_for_leave()
+        if blocked:
             return {
                 "ok": False,
-                "auth_required": auth_required,
+                "auth_required": "signed in" in blocked,
                 "title": title,
                 "error": (
-                    f"The leave is filed, but the calendar event was not created because "
-                    f"{why}.{remedy}"
+                    f"The leave is filed, but the calendar entry was not created because "
+                    f"{blocked}."
                 ),
             }
 
@@ -1661,6 +1752,126 @@ class AgentLoop:
             all_day=True,
         )
         return {**result, "title": title}
+
+    async def _offer_calendar_release(self, match: Dict[str, Any]) -> Dict[str, Any]:
+        """Offer to take a cancelled leave's day back off the calendar.
+
+        The mirror of `_offer_calendar_block`, and the half that was missing:
+        applying leave put a day on the calendar and cancelling it left the day
+        there, so the calendar went on saying the person was away on a day they
+        were working. Nothing in the chat said so either, which is the failure
+        this codebase treats as worst.
+
+        The event is looked up before the question is asked, so the user is
+        only ever asked about something that is really there, and is told its
+        exact title rather than being asked to trust that the right one will be
+        picked.
+        """
+        reason = (match.get("reason") or "").strip()
+        start, end = match["start_date"], match["end_date"]
+        # Both spellings, because whether the leave was a half day is not
+        # reliably recoverable from a rendered row - and an exact title is what
+        # delete_event requires, deliberately (BUG-023).
+        candidates = {
+            _leave_event_title(reason, False),
+            _leave_event_title(reason, True),
+        }
+
+        found: Optional[str] = None
+        could_look = await self._calendar_session_ready()
+        if could_look:
+            listing = await self.call_mcp("list_events", {"date": start})
+            if listing.get("ok"):
+                found = next(
+                    (
+                        e.get("title")
+                        for e in listing.get("events", [])
+                        if e.get("title") in candidates
+                    ),
+                    None,
+                )
+                if found is None:
+                    # Nothing to remove, so nothing to ask about.
+                    return {
+                        "ok": True,
+                        "nothing_to_remove": True,
+                        "message": (
+                            "That leave had no calendar entry, so there was nothing to remove."
+                        ),
+                    }
+
+        label = f'"{found}"' if found else "the calendar entry for that leave"
+        verdict, reply = await self._confirm(
+            f"That leave is cancelled. Shall I also remove {label} from your calendar on "
+            f"{format_range(start, end)}? It goes to your calendar's trash, so it can be "
+            "restored there. (yes/no)"
+        )
+        if verdict == "no":
+            return {
+                "ok": True,
+                "declined": True,
+                "user_reply": reply,
+                "message": (
+                    f'The calendar entry was left in place - the user answered "{reply}". '
+                    "The cancellation itself stands."
+                ),
+            }
+        if verdict != "yes":
+            # Same as the apply side: an unclear answer is information, not a
+            # refusal, and this code must not decide which (BUG-006).
+            return {
+                "ok": True,
+                "unclear": True,
+                "user_reply": reply,
+                "message": (
+                    f"The calendar entry has NOT been removed - the user did not give a plain "
+                    f'yes or no, they replied: "{reply}". The cancellation itself stands. Read '
+                    "their reply: if they want the entry gone, call delete_event with title "
+                    f'"{found}" and date {start}. If they want it kept, leave it alone. If you '
+                    "genuinely cannot tell, call ask_user."
+                ),
+            }
+
+        blocked = await self._ensure_calendar_for_leave()
+        if blocked:
+            return {
+                "ok": False,
+                "auth_required": "signed in" in blocked,
+                "error": (
+                    f"The leave is cancelled, but its calendar entry could not be removed "
+                    f"because {blocked}."
+                ),
+            }
+
+        if found is None:
+            # We could not see the calendar before asking; now we can.
+            listing = await self.call_mcp("list_events", {"date": start})
+            found = next(
+                (
+                    e.get("title")
+                    for e in listing.get("events", [])
+                    if e.get("title") in candidates
+                ),
+                None,
+            )
+            if found is None:
+                return {
+                    "ok": True,
+                    "nothing_to_remove": True,
+                    "message": (
+                        "That leave had no calendar entry, so there was nothing to remove."
+                    ),
+                }
+
+        result = await self.call_mcp("delete_event", {"title": found, "date": start})
+        if result.get("ok"):
+            # The ledger must stop claiming this run created it, or a later
+            # create_event for the same day would be refused as a duplicate.
+            self._events_created = {
+                sig for sig in self._events_created
+                if not (sig[0] == found and sig[1] == start)
+            }
+        return {**result, "title": found}
 
     async def _apply_leave_with_gates(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """Submit a leave request through five sequential gates.
@@ -1762,18 +1973,12 @@ class AgentLoop:
         # Safety-critical: confirmation lives here, not in the prompt, so
         # it holds regardless of what the model asked (or didn't ask)
         # beforehand - same reasoning as cancel_leave's gate (BUG-005).
-        # The calendar's own pre-flight, and the reason it sits here rather
-        # than beside the write: the confirmation below promises a calendar
-        # event, and a promise made to a human has to be checked before it is
-        # made, not after. Discovering the session is gone *after* the yes
-        # spends their decision on something that could not happen and leaves
-        # the leave filed and irreversible - BUG-013's lesson, which the LMS
-        # half of this gate has followed since it was written.
-        calendar_title = _leave_event_title(reason, half_day)
-        calendar_ready = await self._ensure_calendar_for_leave()
+        # This confirmation is about the leave and nothing else. The calendar
+        # entry is a separate decision, asked after the leave is really filed
+        # (_offer_calendar_block) - so this question cannot promise a write to
+        # another system that might then fail (BUG-037).
         question = await self._build_apply_confirmation(
-            leave_type, start_str, end_str, half_day, reason, preflight.get("days"),
-            calendar_title=calendar_title, calendar_ready=calendar_ready,
+            leave_type, start_str, end_str, half_day, reason, preflight.get("days")
         )
         verdict, reply = await self._confirm(question)
         if verdict == "yes":
@@ -1785,12 +1990,10 @@ class AgentLoop:
                 },
             )
             if submitted.get("ok"):
-                # The second half of what the human just approved. It runs
-                # here, on the success path only, so a rejected or failed
-                # application never puts a day on the calendar - and its own
-                # failure is reported beside the leave rather than instead of
-                # it (see _block_out_leave_on_calendar).
-                calendar = await self._block_out_leave_on_calendar(
+                # The leave is filed. Now, and only now, ask about the day on
+                # the calendar - on the success path only, so a rejected or
+                # failed application never leads to a calendar question at all.
+                calendar = await self._offer_calendar_block(
                     leave_type=leave_type,
                     start_str=start_str,
                     end_str=end_str,
@@ -2045,7 +2248,6 @@ class AgentLoop:
     async def _build_apply_confirmation(
         self, leave_type: str, start_str: str, end_str: str,
         half_day: bool, reason: Optional[str], days: Optional[float] = None,
-        calendar_title: Optional[str] = None, calendar_ready: bool = True,
     ) -> str:
         """Build the confirmation question, including the real working-day
         count - weekends and public holidays excluded.
@@ -2066,40 +2268,14 @@ class AgentLoop:
 
         half_day_text = " (half-day)" if half_day else ""
         reason_text = f"reason: {reason}" if reason else "no reason given"
-        # The calendar event is named in the question because the same yes
-        # authorises it. Splitting them into two confirmations would ask the
-        # human to approve the consequence of a decision they just made, and
-        # asking it *after* the leave is filed would be worse still - there is
-        # no "no" left to give at that point.
-        #
-        # And when the calendar cannot be written, the question says so INSTEAD
-        # of promising it. Observed live (trace 329ca15b896d): the question
-        # promised "I'll also block those days out on your calendar", the user
-        # said yes, the leave was filed, and only then did the write find no
-        # Nextcloud session. They had asked for the calendar entry in the very
-        # same sentence as the leave. The remedy is named here, while a yes is
-        # still worth something - and the write re-checks, so signing in during
-        # this pause is enough to make it happen after all.
-        if not calendar_title:
-            calendar_text = ""
-        elif calendar_ready:
-            calendar_text = (
-                f" I'll also block those days out on your calendar as \"{calendar_title}\"."
-            )
-        else:
-            calendar_text = (
-                f" I can NOT add \"{calendar_title}\" to your calendar - you are not signed in "
-                "to Nextcloud in the browser window. Sign in there now and I'll add it when "
-                "you confirm; otherwise the leave is filed with no calendar entry."
-            )
         # Weekday-bearing human format, not ISO: "Monday, 10 August 2026" makes
         # a wrong date obvious when the user asked for a Thursday, which raw
         # "2026-08-10" does not. This is the last line of defence for dates the
         # anchor table can't cover (far-future ones especially).
         return (
             f"You're about to apply for {day_count_text}{leave_type} leave on "
-            f"{format_range(start_str, end_str)}{half_day_text} — {reason_text}."
-            f"{calendar_text} Confirm? (yes/no)"
+            f"{format_range(start_str, end_str)}{half_day_text} — {reason_text}. "
+            "Confirm? (yes/no)"
         )
 
 

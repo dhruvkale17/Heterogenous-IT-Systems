@@ -71,7 +71,10 @@ def build_server(page: Page, name: str = "leave-management-browser") -> MCPServe
     @server.tool()
     async def read_leave_requests(status: Optional[str] = None) -> dict:
         """Read the signed-in user's leave requests. Optional status filter:
-        pending, approved, rejected or cancelled. Omit it to list every one."""
+        active, pending, approved, rejected or cancelled. "active" means the
+        requests that still stand (pending or approved) - use it when the user
+        asks about their leaves without asking for history. Omit the filter
+        entirely to list every one, cancelled and rejected included."""
         try:
             rows = await browser_tools.read_leave_requests(page, status)
         except browser_tools.ToolError as exc:

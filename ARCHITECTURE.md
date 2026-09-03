@@ -342,8 +342,8 @@ model and not enforcement.
 | `read_leave_requests` | read | ISO dates plus display text; status filter normalised (BUG-026) |
 | `read_holidays` | read | Reads the visible holiday table on the dashboard |
 | `validate_leave` | read | Fills the form, clicks **Check request**, and reads its visible result; writes nothing |
-| `apply_leave` | **mutation** | Five sequential gates; see [§8](#8-safety-model). On success it also writes the mirroring calendar event ([§6.5](#65-approved-leave-on-the-calendar)) |
-| `cancel_leave` | **mutation** | MCP-defined `request_id`; the model first reads the matching request through MCP |
+| `apply_leave` | **mutation** | Five sequential gates; see [§8](#8-safety-model). On success it offers the mirroring calendar entry ([§6.5](#65-keeping-leave-and-the-calendar-in-step)) |
+| `cancel_leave` | **mutation** | MCP-defined `request_id`; the model first reads the matching request through MCP. On success it offers to remove that leave's calendar entry ([§6.5](#65-keeping-leave-and-the-calendar-in-step)) |
 
 ### 6.2 Calendar
 
@@ -353,48 +353,48 @@ model and not enforcement.
 | `create_event` | **mutation** | Title grounded in the user's words; fields read back before saving (BUG-022). `all_day` occupies whole days and rejects times sent with it; `end_date` spans several |
 | `delete_event` | **mutation** | Exact title only; verified by re-reading the day (BUG-023) |
 
-### 6.5 Approved leave on the calendar
+### 6.5 Keeping leave and the calendar in step
 
-A leave request that succeeds puts an all-day event on the calendar covering the
-same days, titled `Leave: <the user's own reason>` (plus `(half day)` when the
-leave is one — Nextcloud has no half-day, so without the marker the calendar
-would assert something the leave record does not).
+A leave request and the day blocked out on a calendar are two facts about the
+same absence, in two systems that know nothing about each other. The agent keeps
+them in step, and **asks every time**:
 
-**It is one act, not two.** The orchestrator performs the calendar write itself
-inside `apply_leave`'s gate rather than leaving the model to make a second tool
-call, for the same reason every other write lives there: a promise made to the
-human in a confirmation has to be kept by code. The confirmation names the event
-before either write happens, so the single yes authorises both — asking about the
-event afterwards would be worse than not asking, because the leave is filed by
-then and there is no "no" left to give.
+| LMS change | Offer | On yes |
+|---|---|---|
+| `apply_leave` succeeds | "Shall I also block *dates* out on your calendar as `Leave: <reason>`?" | all-day event across those days |
+| `cancel_leave` succeeds | "Shall I also remove `Leave: <reason>` from your calendar?" | that event deleted (to the calendar's trash) |
 
-**The calendar is pre-flighted too, for the same reason the LMS is (BUG-013),
-and the human is asked to sign in there and then.** Before the confirmation and
-before any write, `_ensure_calendar_for_leave` runs the same handshake every
-calendar tool goes through — it navigates the shared window to Nextcloud's login,
-emits `awaiting_auth`, and waits. Blocking is free at that point and unacceptable
-after it: nothing is filed yet, so the wait is the user's own decision to make. If
-they sign in, the confirmation promises the event; if they never do, it says
-plainly that it cannot add it, and the leave still goes through on its own terms.
-The write then re-checks rather than trusting the pre-flight, so signing in during
-the confirmation pause is also enough. This was missing
-in the first version and failed live (trace `329ca15b896d`): the question promised
-the calendar entry, the user said yes, the leave was filed irreversibly, and only
-then did the write find no session — with the user having asked for the leave and
-the calendar entry in one sentence.
+**Two decisions, asked in order — not one.** The offer comes *after* the LMS
+write has really happened, so it can be declined for free: a "no" leaves the
+leave exactly as filed, and the entry can be asked for later. An earlier version
+folded the calendar into the leave's own confirmation, one yes for both. That
+read well and was wrong twice over: it bound writes to two different systems to a
+single answer, and it let the question promise something that could then fail
+(BUG-037).
+
+**The cancel half is not optional.** Without it the calendar goes on saying the
+person is away on a day they are working, and nothing in the chat says otherwise
+— the silent-wrong-state failure this codebase treats as worst (BUG-038).
 
 Three properties, in order of how badly getting them wrong would hurt:
 
 | Property | Why | How |
 |---|---|---|
-| It cannot undo the leave | The request is filed and irreversible before this runs; reporting it as a failed application would be a lie | Every failure returns as a report beside the leave, never as an exception |
-| It cannot block | `_ensure_ncal_authenticated` waits up to three minutes for a human sign-in — right when the calendar *is* the task, wrong when the task is already done | A live-session probe (`_ncal_session_live`), then an honest "not added" plus what to do about it |
+| It cannot undo the LMS change | The leave is filed, or cancelled, and irreversible before this runs | Every failure returns as a report beside it, never as an exception, and never as a failed leave |
+| It cannot guess which event | Deleting the wrong entry cannot be undone | The day is read first, matched against the exact title this feature would have written, and the user is shown that title. No match, no question |
 | It cannot invent | The title goes onto a real calendar | It is the user's own reason, already grounded by the gate above it (BUG-015) |
 
-The ledger folds a successful calendar write into the leave's own line, so an
-ordinary run still reads as one mutation and the footer stays hidden (BUG-008). A
-failed one gets a line of its own and the footer appears — a filed leave whose day
-is missing from the calendar is exactly the discrepancy the footer exists to show.
+Each offer is answered three ways, not two. A plain no declines; a plain yes
+acts; **anything else is treated as information, not refusal** — the reply goes
+back to the model verbatim so it can act on what was actually asked for. "yes but
+from 9 am to 1 pm" is a yes with a correction attached, and reading it as a no
+threw away both halves (BUG-039). It is also how a request the offer itself
+cannot express is served: the offer only writes all-day events, so a part-day
+request is routed to `create_event`, which is already gated and grounded.
+
+A declined or unclear offer is not a failure and leaves no ledger line — a record
+of verified actions should not carry an entry for something nobody did. A
+*failed* one gets its own line, because then the two systems really do disagree.
 
 ### 6.3 Manager-only
 
@@ -517,14 +517,92 @@ code stays safe to point at a real production instance.
 
 ### 9.2 Session handling
 
-- The LMS session is captured via Playwright `storage_state` and reused for 8 hours;
-  a forced re-authentication toggle is available in both consoles.
-- The LMS authenticates through Nextcloud via OAuth2, so a single sign-in often
-  covers both systems — but the sessions expire independently and either may prompt.
+**Session lifetimes follow NIST SP 800-63B AAL2.** That is the assurance level an
+internal HR system belongs at: a leave record carries personal data, and a reason
+such as "doctor appointment" is health information by implication. AAL2 requires
+reauthentication *at least every 12 hours regardless of activity*, and *after 30
+minutes of inactivity*. OWASP ASVS v4.0 §3.3 (Session Termination) requires the
+same pair — an idle timeout and an absolute one — and its guidance for
+applications of this sensitivity lands in the same range.
+
+| Setting | Value | Where | Standard |
+|---|---|---|---|
+| Absolute session lifetime | **12 h** (43 200 s) | `LMS_SESSION_ABSOLUTE_SECONDS` | NIST 800-63B §7.2 (AAL2) |
+| Idle timeout | **30 min** (1 800 s) | `LMS_SESSION_IDLE_SECONDS` | NIST 800-63B §7.2 (AAL2) |
+| Nextcloud idle timeout | **30 min** (1 800 s) | `session_lifetime` | aligned to the above |
+| Nextcloud "stay logged in" | **12 h** (43 200 s) | `remember_login_cookie_lifetime` | capped to the absolute limit |
+| Nextcloud session heartbeat | **off** | `session_keepalive` | an open tab must not defeat the idle timeout |
+| OAuth2 `state` cookie | **10 min**, single use | `sso.py` | OAuth 2.0 Security BCP (short-lived, single-use) |
+
+Both LMS limits are **enforced server-side**, which they previously were not.
+`auth.py` used `URLSafeSerializer`, which embeds no timestamp, so `loads()` could
+not expire anything: the "8 hour" limit was only the cookie's `max-age`, a hint to
+the browser and no obstacle to replaying the value. Sessions were in effect
+eternal. It now uses `URLSafeTimedSerializer` — the signer's own timestamp is the
+idle clock, and a `started_at` in the payload is the absolute one.
+
+**The idle window slides; the session's birthday does not.** Every authenticated
+request re-issues the cookie with the original `started_at`, so a session touched
+every 29 minutes still expires at 12 hours. Extending the absolute lifetime by
+staying busy is the failure mode idle timeouts are known for.
+
+Two consequences of the two systems being separate, both deliberate:
+
+- The LMS session is captured via Playwright `storage_state` and reused across
+  runs; a forced re-authentication toggle is available in both consoles.
+- The LMS authenticates through Nextcloud via OAuth2, so one sign-in covers both
+  systems *at that moment* — but the sessions then expire independently and either
+  may prompt on its own. Nextcloud's defaults (24 h idle, 15-day "stay logged in")
+  used to make this asymmetric enough that a live LMS session routinely outlived
+  the calendar one, and vice versa; aligning both to AAL2 removes most of that
+  drift, though not the principle (see BUG-037, BUG-038).
 - Session validity is checked against each system's own identity endpoint. Inferring
   it from a redirect URL produced a false "signed in" for every request (BUG-021).
 
-### 9.3 Input handling
+### 9.3 Known gap: the session signing key is a committed default
+
+**Deliberately not fixed yet, so that a fresh clone runs without setup.** Recorded
+here because it is a real defect, understood, and deferred on purpose rather than
+missed.
+
+`lms/app/auth.py` falls back to `LMS_SECRET_KEY="dev-secret-change-me"`, a value
+also present in `run.sh` and `.env.example` and therefore public to anyone with
+the repository. It is the HMAC key signing session cookies, so it can be used to
+mint a valid session for any `user_id` with no password and no Nextcloud —
+demonstrated during review by forging a manager session that the API accepted.
+The AAL2 lifetimes in [§9.2](#92-session-handling) are correct limits on a
+forgeable token; they do not make it unforgeable.
+
+Classification: **CWE-321** (Use of a Hard-coded Cryptographic Key), **CWE-798**.
+Violates **OWASP ASVS v4.0 §2.10 / §6.4** (secrets must not be hard-coded in
+source).
+
+The fix, when it is wanted, is three small changes:
+
+1. Drop the fallback. If `LMS_SECRET_KEY` is unset, mint `secrets.token_urlsafe(32)`
+   — 256 bits, meeting **NIST SP 800-57 Part 1 Rev.5** for symmetric keys — and
+   persist it to a gitignored file with mode `0600`. Every clone then has its own
+   key and none is in the repository.
+2. Refuse to start on the literal `dev-secret-change-me` or an empty value. A
+   silent fallback is how this survived; `.env.example` should carry a comment,
+   not a value.
+3. Accept that rotating the key invalidates every existing session. That is
+   correct here — the existing ones are forgeable and should die. Graceful
+   rotation via itsdangerous `fallback_signers` is the production answer and
+   unnecessary at this stage.
+
+**Why it is deferred:** step 2 would stop the project starting for anyone whose
+`.env` still carries the default, which is the wrong trade while the priority is
+that a reviewer can clone and run it. This is a local, single-user prototype with
+no production deployment planned. In a real deployment the key would be injected
+from a secrets manager and never written to a filesystem at all.
+
+Also outstanding from the same review, and lower severity: the OAuth2 flow has no
+PKCE (acceptable for a confidential client under OAuth 2.0, required by OAuth
+2.1); any Nextcloud account self-provisions an LMS `employee`; and identity is
+joined on email, so an address change orphans a leave history.
+
+### 9.4 Input handling
 
 Session ids arriving over HTTP are resolved against the traces directory and
 rejected if they escape it. Model output rendered in the consoles is HTML-escaped
@@ -613,11 +691,11 @@ Setup and run instructions live in [README.md](README.md). Summary:
 
 | Limitation | Detail |
 |---|---|
-| No cross-run memory | Each task rebuilds its message history from scratch |
 | No leave editing | Apply and cancel only; no modify-in-place |
 | Half-day support | Present in API, schema and model, but rarely exercised |
 | Single-session | One browser, one connection; not multi-user |
-| Browser stays visible | Headless-after-authentication is not implemented |
+| Session key is a committed default | Sessions can be forged. Understood and deliberately deferred so a fresh clone runs without setup — see [§9.3](#93-known-gap-the-session-signing-key-is-a-committed-default) |
+| Conversation memory is a digest | Prior tasks carry as one (task, answer) pair each, not their full transcripts; tool results from earlier tasks are not replayed |
 
 ### 13.2 By design
 
@@ -626,7 +704,7 @@ Setup and run instructions live in [README.md](README.md). Summary:
 | Screenshots are human-only | `llm.py` sends text only. Visual content is unreachable without a vision model and a real architectural change (ADR-002) |
 | Weekday check ignores negation | "not Tuesday, make it Friday" names both weekdays. Reliable negation handling is NLP beyond this scope |
 | Reason grounding rejects paraphrase | Say "I'm sick" and a reason of "illness" is refused. Strict deliberately; the tightest constraint in the system |
-| `storage_state` restores cookies only | `localStorage` is ignored. Correct today because authentication is cookie-based; latent if that changes |
+| Legacy conversation grouping is inferred | Runs recorded before conversations had an identity are grouped by a 30-minute gap in their timestamps, at read time. Traces are never rewritten |
 
 ### 13.3 Model-dependent
 

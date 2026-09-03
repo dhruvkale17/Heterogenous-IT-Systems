@@ -43,6 +43,8 @@ session (app version 6.5.3):
 
 from __future__ import annotations
 
+import asyncio
+import os
 import re
 import time
 from datetime import date as date_cls
@@ -100,6 +102,27 @@ def _expected_time_str(hour: int, minute: int) -> str:
     return f"{hour12}:{minute:02d} {period}"
 
 
+# Nextcloud Calendar's responsive cutoff. At or above this the "Create new
+# event" button is a real button with that accessible name; below it the app
+# collapses and the name disappears from the accessibility tree.
+CALENDAR_MIN_VIEWPORT_WIDTH = 1024
+
+
+def _missing_create_button_reason(width: Optional[int]) -> str:
+    if width is not None and width < CALENDAR_MIN_VIEWPORT_WIDTH:
+        return (
+            f"The calendar's \"Create new event\" button is not reachable at a "
+            f"{width}px viewport - Nextcloud collapses it below "
+            f"{CALENDAR_MIN_VIEWPORT_WIDTH}px. Nothing has been created. Widen the "
+            f"browser window (BROWSER_WINDOW_WIDTH) and try again; retrying at this "
+            f"size will fail the same way."
+        )
+    return (
+        "Could not find the calendar's \"Create new event\" button, so nothing has "
+        "been created. The Calendar app may not have finished loading."
+    )
+
+
 class NextcloudBrowser:
     """Owns one persistent Playwright/Chromium profile for the life of the
     MCP server process. Lazily started on first use, reused across every
@@ -140,10 +163,22 @@ class NextcloudBrowser:
             raise ToolError("start() needs a profile_dir - use from_existing_page() to wrap an existing page instead")
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self._playwright = await async_playwright().start()
+        # 1100, not less: Nextcloud Calendar collapses its "Create new event"
+        # button below a 1024px viewport - it stays in the DOM but stops being
+        # exposed as a button with that accessible name, so get_by_role waits
+        # the full timeout and dies (confirmed live: 1024 works, 1000 does
+        # not). A 960px window shrank to fit the user's screen turned every
+        # calendar write into "Timeout 15000ms exceeded waiting for
+        # get_by_role(\"Create new event\")" with no hint as to why. The margin
+        # above 1024 is deliberate - sitting exactly on a breakpoint is how
+        # this comes back.
+        width = int(os.getenv("BROWSER_WINDOW_WIDTH", "1100"))
+        height = int(os.getenv("BROWSER_WINDOW_HEIGHT", "720"))
         self.context = await self._playwright.chromium.launch_persistent_context(
             user_data_dir=str(self.profile_dir),
             headless=False,
-            viewport={"width": 1280, "height": 900},
+            args=[f"--window-size={width},{height}"],
+            viewport={"width": width, "height": height},
         )
         self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
 
@@ -181,6 +216,39 @@ class NextcloudBrowser:
         except Exception:
             return False
         return True
+
+    async def open_login(self) -> None:
+        """Put the window on Nextcloud's login page, keeping Calendar as the
+        return destination.
+
+        A failed /apps/calendar navigation can be a bare 401 rather than a
+        redirect, so the login UI is opened explicitly rather than hoped for.
+        """
+        if "/login" not in self.page.url:
+            await self.page.goto(
+                f"{self.base_url}/login?redirect_url=%2Fapps%2Fcalendar",
+                wait_until="domcontentloaded",
+            )
+
+    async def wait_until_signed_in(self, timeout_seconds: float) -> bool:
+        """Poll until a human has signed in, or the deadline passes.
+
+        Never navigates while the human may be mid-type on the login form -
+        that was the old "the page keeps reloading itself" failure. Some
+        Nextcloud configurations land on Dashboard or Files rather than the
+        redirect target, so a completed transition away from /login is
+        followed by one verifying navigation to Calendar.
+        """
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if await self.is_signed_in_probe():
+                return True
+            url = self.page.url
+            if "/login" not in url and "/apps/calendar" not in url:
+                if await self.is_signed_in():
+                    return True
+            await asyncio.sleep(0.5)
+        return False
 
     async def _settle_grid(self, timeout_ms: int = 10_000) -> None:
         """Wait until the calendar grid has actually rendered.
@@ -282,7 +350,18 @@ class NextcloudBrowser:
             # itself loads asynchronously after that fires (confirmed live:
             # still empty right after), so wait for the network to actually
             # go quiet.
-            await self.page.reload(wait_until="networkidle")
+            try:
+                await self.page.reload(wait_until="networkidle", timeout=15_000)
+            except Exception:
+                # networkidle is a heuristic for "the event data has arrived",
+                # not the fact itself - and Nextcloud does not always go quiet
+                # (confirmed live: a 30s reload timeout failed list_events on a
+                # page that had in fact loaded). _settle_grid below is the real
+                # check: it waits for the grid and then for the event count to
+                # stop moving, and raises its own honest error if the grid
+                # never renders. So a slow reload is not a reason to fail here
+                # - it is a reason to stop waiting and go ask the grid.
+                pass
         except Exception as exc:
             raise ToolError(f"Could not open the calendar view: {exc}")
         await self._settle_grid()
@@ -438,6 +517,13 @@ class NextcloudBrowser:
                 return
         raise ToolError(f"Time picker shows {actual!r} after selecting {expected!r} (gave up after retry)")
 
+    def _viewport_width(self) -> Optional[int]:
+        try:
+            size = self.page.viewport_size
+            return int(size["width"]) if size else None
+        except Exception:
+            return None
+
     async def _set_all_day(self, popover) -> None:
         """Turn on the editor's "All day" switch, and confirm it took.
 
@@ -548,7 +634,16 @@ class NextcloudBrowser:
                 await self.page.get_by_role("button", name="Create new event").click(timeout=15_000)
             except Exception:
                 await self.page.reload(wait_until="networkidle")
-                await self.page.get_by_role("button", name="Create new event").click(timeout=15_000)
+                try:
+                    await self.page.get_by_role("button", name="Create new event").click(timeout=15_000)
+                except Exception:
+                    # Say WHY, rather than re-raising a bare Playwright timeout.
+                    # Below a 1024px viewport this button stays in the DOM but
+                    # is no longer exposed as a button with that name, so the
+                    # locator can never match and every retry costs another 15s
+                    # for the same reason. A run burned four attempts and two
+                    # minutes on this before anyone could see the cause.
+                    raise ToolError(_missing_create_button_reason(self._viewport_width()))
 
             # Scoped to the popover itself: `input[placeholder="Select
             # date"]` also matches the sidebar's own mini-calendar

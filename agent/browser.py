@@ -24,6 +24,11 @@ from .events import AUTH_OK, AWAITING_AUTH, EventEmitter
 # `agent/server.py` builds AgentBrowser from, so the two cannot disagree.
 LMS_WEB_URL = os.getenv("LMS_WEB_URL", "http://localhost:5173").rstrip("/")
 
+# The requests that still stand. Same pair cancel_leave treats as cancellable,
+# deliberately: "which of my leaves are live?" and "which could I cancel?" are
+# the same question asked two ways.
+ACTIVE_LEAVE_STATUSES = ("pending", "approved")
+
 
 class AuthTimeoutError(Exception):
     pass
@@ -32,9 +37,10 @@ class AuthTimeoutError(Exception):
 class AgentBrowser:
     """Owns the Playwright process, browser, context and page for one run."""
 
-    def __init__(self, web_base_url: str, storage_state_path: Path):
+    def __init__(self, web_base_url: str, storage_state_path: Path, headless: bool = True):
         self.web_base_url = web_base_url.rstrip("/")
         self.storage_state_path = storage_state_path
+        self.headless = headless
         self._playwright: Optional[Playwright] = None
         self._browser = None
         self.context: Optional[BrowserContext] = None
@@ -42,16 +48,93 @@ class AgentBrowser:
 
     async def start(self) -> None:
         self._playwright = await async_playwright().start()
+        await self._launch()
+
+    async def relaunch(self, headless: bool) -> None:
+        """Swap between a visible window and none, carrying the session over.
+
+        A window is only needed while a human is typing their password. Once
+        they have, the session lives in cookies and localStorage, so it can be
+        handed to a fresh browser that draws nothing - verified live: a
+        Nextcloud session established headed still reports `OC.currentUser` and
+        opens the event editor after the headed browser has been closed.
+
+        Playwright cannot toggle headlessness on a running browser, so this
+        exports the state, closes everything below the Playwright process, and
+        launches again seeded from it. Callers must do this BEFORE the MCP
+        servers bind, because they capture `page` and would keep pointing at
+        the browser that just went away.
+        """
+        if headless == self.headless and self._browser is not None:
+            return
+        await self.save_state()
+        await self._close_browser()
+        self.headless = headless
+        await self._launch()
+
+    async def _launch(self) -> None:
         # Headed: the whole point is that the human can see and use this window.
-        self._browser = await self._playwright.chromium.launch(headless=False, args=["--window-size=1280,900"])
-        self.context = await self._browser.new_context(viewport={"width": 1280, "height": 900})
+        # Size is configurable because this window sits on the user's screen for
+        # the whole run, beside the console they are reading. 1280x900 filled
+        # most of a laptop display; 960x720 is enough for the LMS and for
+        # Nextcloud's calendar grid while leaving the console visible.
+        # 1100, not less: Nextcloud Calendar collapses its "Create new event"
+        # button below a 1024px viewport - it stays in the DOM but stops being
+        # exposed as a button with that accessible name, so get_by_role waits
+        # the full timeout and dies (confirmed live: 1024 works, 1000 does
+        # not). A 960px window shrank to fit the user's screen turned every
+        # calendar write into "Timeout 15000ms exceeded waiting for
+        # get_by_role(\"Create new event\")" with no hint as to why. The margin
+        # above 1024 is deliberate - sitting exactly on a breakpoint is how
+        # this comes back.
+        width = int(os.getenv("BROWSER_WINDOW_WIDTH", "1100"))
+        height = int(os.getenv("BROWSER_WINDOW_HEIGHT", "720"))
+        self._browser = await self._playwright.chromium.launch(
+            headless=self.headless, args=[f"--window-size={width},{height}"]
+        )
+        # Seeded with storage_state rather than add_cookies: localStorage is
+        # part of a Nextcloud session too, and add_cookies restores only half
+        # of it. This is also what makes the headed -> headless handoff work.
+        self.context = await self._browser.new_context(
+            viewport={"width": width, "height": height},
+            storage_state=str(self.storage_state_path)
+            if self.storage_state_path.exists()
+            else None,
+        )
         self.page = await self.context.new_page()
 
-    async def stop(self) -> None:
+    async def save_state(self) -> None:
+        """Persist cookies and localStorage for the next launch or the next run."""
+        if self.context is None:
+            return
+        try:
+            storage = await self.context.storage_state()
+        except Exception:
+            return
+        self.storage_state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.storage_state_path.write_text(_json_dump(storage))
+
+    async def _close_browser(self) -> None:
         if self.context:
             await self.context.close()
         if self._browser:
             await self._browser.close()
+        self.context = self._browser = self.page = None
+
+    async def probe_signed_in(self) -> Optional[dict]:
+        """Who is signed in, or None - without prompting anyone.
+
+        The half of `ensure_authenticated` that needs no human, so a caller can
+        find out whether a window is required before opening one.
+        """
+        try:
+            await self.page.goto(f"{self.web_base_url}/dashboard")
+        except Exception:
+            return None
+        return await self._read_signed_in_user(timeout_ms=8_000)
+
+    async def stop(self) -> None:
+        await self._close_browser()
         if self._playwright:
             await self._playwright.stop()
 
@@ -74,13 +157,12 @@ class AgentBrowser:
         if force:
             await self.context.clear_cookies()
 
-        if not force and self.storage_state_path.exists():
-            await self.context.add_cookies(_cookies_from_storage_state(self.storage_state_path))
-            await self.page.goto(f"{self.web_base_url}/dashboard")
-            me = await self._read_signed_in_user(timeout_ms=8_000)
+        if not force:
+            # The context was already seeded from storage_state at launch.
+            me = await self.probe_signed_in()
             if me is not None:
                 return me
-            # Saved cookie no longer works - fall through to a fresh login.
+            # Saved session no longer works - fall through to a fresh login.
 
         await self.page.goto(f"{self.web_base_url}/login")
         await emitter.emit(
@@ -96,9 +178,7 @@ class AgentBrowser:
         while time.monotonic() < deadline:
             me = await self._read_signed_in_user(timeout_ms=250)
             if me is not None:
-                storage = await self.context.storage_state()
-                self.storage_state_path.parent.mkdir(parents=True, exist_ok=True)
-                self.storage_state_path.write_text(_json_dump(storage))
+                await self.save_state()
                 # `system` on every auth event, so the console can name the
                 # application that was signed into instead of inferring it
                 # from the payload's shape. The calendar's AUTH_OK carries no
@@ -133,6 +213,9 @@ class AgentBrowser:
         return values if all(values.values()) else None
 
 
+# Kept although nothing calls it any more: the context is now seeded with the
+# whole storage_state at launch, which restores localStorage as well as
+# cookies. Left here because it documents the shape of the file.
 def _cookies_from_storage_state(path: Path) -> list:
     import json
 
@@ -321,7 +404,14 @@ async def read_leave_requests(page: Page, status: Optional[str] = None) -> List[
         row_status = (
             await tr.locator(f"[data-testid='leave-status-{req_id}']").inner_text()
         ).strip()
-        if status and row_status != status:
+        # "active" is not a status the LMS stores - it is the pair that still
+        # stands, which is exactly the set cancel_leave will act on. The user
+        # asking to see "my applied leaves" means these; cancelled and rejected
+        # ones are history and answering with them buries what they asked for.
+        if status == "active":
+            if row_status not in ACTIVE_LEAVE_STATUSES:
+                continue
+        elif status and row_status != status:
             continue
         # Read the machine-readable ISO dates from data attributes rather than
         # parsing the displayed text: the page shows "10 - 12 August 2026" for

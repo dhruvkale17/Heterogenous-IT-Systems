@@ -1,6 +1,6 @@
 # Defect log
 
-**36 historical defects, each with a recorded root cause and fix.** Regression
+**38 historical defects, each with a recorded root cause and fix.** Regression
 tests remain for capabilities still present in the current architecture. The
 guardrail register in [ARCHITECTURE.md §8.1](ARCHITECTURE.md#81-guardrail-register)
 links retained protections back to the failures that motivated them.
@@ -1606,6 +1606,96 @@ had just watched it happen. The one fact they wanted was buried.
 
 ---
 
+## BUG-039: "yes but from 9 am to 1 pm" was recorded as a refusal
+
+- **Found:** 2026-09-02 — found in the user's own testing, trace
+  `traces/223200e8de09.jsonl`
+- **Severity:** High — the user asked for something and was told they had
+  declined it
+
+### Description
+Asked *"Shall I also block Wednesday, 16 September 2026 out on your calendar as
+\"Leave: Project Presentation\"?"*, the user answered **"yes but from 9 am to 1
+pm"**. That is a yes with a correction attached. The offer read it as a no:
+nothing was created, the result said `declined: true`, and the message handed to
+the model was *"No calendar entry was created - the user answered 'yes but from
+9 am to 1 pm' ... Do not create it anyway; if they change their mind they will
+ask."*
+
+So both halves of the reply were thrown away. The user got no entry, and was
+told they had refused one they had just asked for. The model, given a result
+that contradicted what it could see the user say, then narrated an event that
+did not exist - *"Here are your events for today: From 09:00 to 13:00 - Leave:
+Project Presentation"* - though the ledger correctly reported only the leave, so
+the invention never reached the final message.
+
+This is BUG-006 in a new place. `apply_leave` and `cancel_leave` have surfaced
+unclear replies verbatim since that bug precisely because *"not a plain yes/no"
+is usually the user supplying information*. Both calendar offers, added later,
+collapsed everything that was not the literal token `yes` into a decline -
+including **"yes please"**, which also classifies as unclear, so this was not an
+exotic phrasing.
+
+- **Also latent:** the offer only ever creates an all-day event, so even a
+  correctly understood "from 9 am to 1 pm" had no path through it.
+
+### Fix
+- **Fixed:** 2026-09-02
+- **Change:** both offers are now three-way. A plain `no` declines. A plain
+  `yes` acts. Anything else returns `unclear: true` with the reply verbatim and
+  instructions to act on it - `create_event` with the times or title the user
+  actually asked for, or `delete_event` on the cancel side - which is how the
+  all-day-only limitation is answered too: the model has the general tool, and
+  it is already gated and grounded.
+- **The question now invites the answer that broke it.** It ends "(yes/no - or
+  tell me the times if you would rather block only part of the day.)" rather
+  than presenting a binary it would then mishandle.
+- **An unclear answer changes nothing and claims nothing.** No calendar write,
+  and no ledger line - a record of verified actions must not carry an entry for
+  an action nobody took.
+
+## BUG-038: cancelling a leave left the day blocked out on the calendar
+
+- **Found:** 2026-09-01 — found in the user's own testing, trace
+  `traces/3fe676fe6496.jsonl`
+- **Severity:** High — the two systems disagree, and nothing says so
+
+### Description
+*"delete the leave on 11 septmeber"* cancelled request #1 correctly. Nothing
+touched the calendar: `_cancel_leave_with_gate` calls `cancel_leave` and stops.
+
+The feature was one-way. Applying leave put an all-day entry on the calendar;
+cancelling it left the entry there. The calendar then asserts the person is away
+on a day they are working - to them, and to anyone who shares that calendar -
+and no part of the conversation says so. Silent wrong state is the failure this
+project cares most about (BUG-001, BUG-023 are the same shape).
+
+It did not bite in the trace itself only by luck: request #1 predated the
+calendar feature, so 11 September had no entry to orphan. The user's two live
+requests, on 10 and 22 September, both had one.
+
+- **Also wrong, and the same root cause:** the offer to *create* was folded into
+  the leave's own confirmation, so the two directions were not symmetric and
+  could not be. See BUG-037.
+
+### Fix
+- **Fixed:** 2026-09-01
+- **Change:** both directions are now explicit offers made after the LMS write
+  has succeeded. `_offer_calendar_block` after `apply_leave`,
+  `_offer_calendar_release` after `cancel_leave`.
+- **The event is found before the question is asked.** The day is read, matched
+  against the exact title this feature would have written - both the plain and
+  the `(half day)` spelling, since which one applies is not reliably
+  recoverable from a rendered row - and the user is shown that exact title. No
+  match means no question, so nobody is asked about an entry that does not
+  exist. An unrelated event on the same day is never offered: deleting the
+  wrong one cannot be undone (BUG-023).
+- **Neither half can be lost to the other.** A calendar failure is reported
+  beside the cancellation, never instead of it, and gets its own ledger line
+  because at that point the two systems really do disagree. A *declined* offer
+  gets no ledger line at all - a record of verified actions should not carry an
+  entry for something nobody did.
+
 ## BUG-037: the confirmation promised a calendar entry the agent could not write
 
 - **Found:** 2026-08-30 — found in the user's own testing, trace
@@ -1641,9 +1731,15 @@ calendar half, added later, skipped it.
 
 ### Fix
 - **Fixed:** 2026-08-30
-- **Change:** `_ensure_calendar_for_leave` runs the Nextcloud sign-in handshake
-  *before* `_build_apply_confirmation`, and the question is built from the
-  result. The handshake already existed and is what every calendar tool uses —
+- **Superseded, and the reason is the fix.** The first repair pre-flighted the
+  calendar so the promise would be truthful. The promise itself was the
+  problem: one answer was binding writes to two systems that fail
+  independently. The calendar is now a separate offer made *after* the leave is
+  filed (see BUG-038 and ARCHITECTURE 6.5), so the leave's confirmation makes
+  no claim about the calendar at all and there is nothing left to pre-flight.
+- **Original change:** `_ensure_calendar_for_leave` ran the Nextcloud sign-in
+  handshake *before* `_build_apply_confirmation`, and the question was built
+  from the result. The handshake already existed and is what every calendar tool uses —
   it opens Nextcloud's login in the shared window, emits `awaiting_auth` and
   waits — but the leave path had never called it, so a task that asked for a
   leave *and* a calendar entry got the LMS login and never the calendar one.
@@ -1712,6 +1808,23 @@ from the LMS over MCP, the same bug produces a self-contradicting confirmation
 - **Tests:** `tests/test_arg_coercion.py`, including the verbatim trace case.
 
 ---
+
+## Known, understood, deliberately not fixed yet
+
+- **The session signing key is a committed default** — `LMS_SECRET_KEY` falls
+  back to `dev-secret-change-me`, which is in `auth.py`, `run.sh` and
+  `.env.example`. It signs session cookies, so it can be used to mint a session
+  for any `user_id` with no password: demonstrated during review by forging a
+  manager session the API accepted. CWE-321 / CWE-798; OWASP ASVS v4.0 §2.10.
+  The three-line fix and the reason for deferring it are in ARCHITECTURE.md
+  §9.3 — briefly, refusing to start on the known-bad value would stop the
+  project running for a reviewer who has not set a key, which is the wrong
+  trade while the priority is that it can be cloned and run. Not a production
+  deployment.
+- **Lower severity, same review:** no PKCE on the OAuth2 flow (fine for a
+  confidential client under OAuth 2.0, required by 2.1); any Nextcloud account
+  self-provisions an LMS employee; identity joins on email, so an address
+  change orphans a leave history.
 
 ## Known non-bugs (logged so they aren't rediscovered)
 - **The `screenshot` tool captures real pixels but the model never sees

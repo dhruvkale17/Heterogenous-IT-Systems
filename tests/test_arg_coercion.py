@@ -137,3 +137,54 @@ def test_unknown_tool_leaves_arguments_alone():
 def test_undeclared_argument_is_left_alone():
     args = coerce_args("apply_leave", {"surprise": "False"}, MCP_APPLY_SCHEMA)
     assert args["surprise"] == "False"
+
+
+# ---------------------------------------------------------------------------
+# The "active" status filter
+# ---------------------------------------------------------------------------
+#
+# "show me my applied leaves" was answered with every request ever made,
+# cancelled ones included, because the only filters were the four stored
+# statuses and "no filter". "Active" - the pair that still stands - is a real
+# question the tool could not express.
+
+
+def test_active_is_an_accepted_filter():
+    from agent.loop import _normalize_status_filter
+
+    assert _normalize_status_filter("active") == ("active", None)
+    assert _normalize_status_filter("ACTIVE") == ("active", None)
+
+
+def test_the_stored_statuses_still_work():
+    from agent.loop import _normalize_status_filter
+
+    for status in ("pending", "approved", "rejected", "cancelled"):
+        assert _normalize_status_filter(status) == (status, None)
+
+
+def test_no_filter_still_means_everything():
+    from agent.loop import _normalize_status_filter
+
+    assert _normalize_status_filter(None) == (None, None)
+    assert _normalize_status_filter("none") == (None, None)
+
+
+def test_an_unusable_filter_still_fails_loudly():
+    """BUG-026: a filter that cannot be honoured must not quietly match no rows
+    and read as an empty account."""
+    from agent.loop import _normalize_status_filter
+
+    status, error = _normalize_status_filter("live")
+    assert status is None
+    assert error and "not a leave status" in error
+    assert "active" in error, "the new option should be offered in the error"
+    assert "do not treat this as an empty list" in error
+
+
+def test_active_means_pending_or_approved():
+    """Same pair cancel_leave treats as cancellable - "which of my leaves are
+    live?" and "which could I cancel?" are one question asked two ways."""
+    from agent.browser import ACTIVE_LEAVE_STATUSES
+
+    assert set(ACTIVE_LEAVE_STATUSES) == {"pending", "approved"}

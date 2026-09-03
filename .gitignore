@@ -18,3 +18,9 @@ tests/_scratch/
 .DS_Store
 .vscode/
 .idea/
+
+# Local backups made while working - the .env one carries live API keys, and the
+# database ones are snapshots of a developer's own test data. Neither belongs in
+# the repository, and both are easy to sweep in with `git add -A`.
+.env.bak*
+lms.db.backup-*

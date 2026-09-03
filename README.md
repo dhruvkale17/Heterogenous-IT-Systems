@@ -119,6 +119,20 @@ calendar half of a leave application will report that it could not be added.
 
 ---
 
+### A note before you expose this anywhere
+
+This is a local prototype. It ships with a **known, deliberate security gap**: the
+session signing key falls back to a value committed in the repository, so session
+cookies can be forged. It is left that way on purpose, so a fresh clone runs
+without any setup — the defect, its CWE classification and the three-line fix are
+written up in [ARCHITECTURE.md](ARCHITECTURE.md) §9.3. Run it on your own machine;
+do not put it on a network you share.
+
+Session lifetimes themselves follow NIST SP 800-63B AAL2 (12 h absolute, 30 min
+idle) and are enforced server-side — see §9.2.
+
+---
+
 ## Tests
 
 ```bash
