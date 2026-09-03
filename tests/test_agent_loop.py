@@ -82,6 +82,67 @@ async def authed_page():
     await browser.stop()
 
 
+def _live_request_ids() -> set:
+    """Ids of every request that could still collide with a future booking."""
+    from sqlmodel import Session, select
+
+    from lms.app.models import LeaveRequest, LeaveStatus, engine
+
+    with Session(engine) as session:
+        return {
+            row.id
+            for row in session.exec(
+                select(LeaveRequest).where(
+                    LeaveRequest.status.in_([LeaveStatus.pending, LeaveStatus.approved])
+                )
+            ).all()
+        }
+
+
+@pytest.fixture(autouse=True)
+def _release_whatever_the_test_files():
+    """Cancel what a test files, whether or not it reaches its own cleanup.
+
+    Most tests already cancel what they create in a `finally`. That is not
+    enough, because several assert on the conversation *before* that block:
+    an assertion that fails - because behaviour changed, say - skips the
+    cleanup entirely and leaves a live request behind. The next run picks the
+    same fixture date, the server correctly refuses it as an overlap, and one
+    stale expectation resurfaces as a date collision in a different test,
+    where it reads as a product bug. That is how this database reached 137
+    requests, six of them approved and sitting squarely on fixture dates.
+
+    A test's own `finally` is still the right place to clean up: it runs at
+    once and keeps the test readable. This is the backstop for the case that
+    block cannot cover - its own test failing before it.
+
+    Cancelling through `leave_service` rather than the page keeps the balances
+    honest and works after the browser is closed.
+    """
+    before = _live_request_ids()
+    yield
+
+    leaked = _live_request_ids() - before
+    if not leaked:
+        return
+
+    from sqlmodel import Session
+
+    from lms.app import leave_service
+    from lms.app.models import LeaveRequest, engine
+
+    with Session(engine) as session:
+        for request_id in sorted(leaked):
+            row = session.get(LeaveRequest, request_id)
+            if row is None:
+                continue
+            try:
+                leave_service.cancel_leave(session, row.user_id, request_id)
+            except leave_service.LeaveValidationError:
+                # Already resolved, or started - either way it is inert now.
+                pass
+
+
 async def make_loop(page, script, ask_user_fn=None, **kw):
     llm = FakeLLM(script)
     emitter = EventEmitter("loop-test", SCRATCH / "traces")
@@ -257,10 +318,16 @@ async def test_ledger_corrects_a_false_finish_summary(authed_page):
 
     try:
         # Order of ask_user calls the loop will actually make: hard gate for
-        # id1 (yes), hard gate for id2 (no - denied), then the model's own
-        # follow-up question about id2 (yes) - which the buggy script below
-        # never acts on.
-        responses = iter(["yes", "no", "yes"])
+        # id1 (yes); the calendar-release offer that now follows any
+        # successful cancellation (no - this test is about the ledger, not the
+        # calendar, and declining leaves the cancellation itself untouched);
+        # hard gate for id2 (no - denied); then the model's own follow-up
+        # question about id2 (yes) - which the buggy script below never acts
+        # on. Miscounting here is not a harmless off-by-one: every answer
+        # shifts onto the wrong question, and the "no" meant for id2's gate
+        # lands on the calendar offer instead, so id2 really does get
+        # cancelled and the test contradicts the bug it reproduces.
+        responses = iter(["yes", "no", "no", "yes"])
 
         async def scripted_ask(question: str) -> str:
             return next(responses)
@@ -542,7 +609,11 @@ async def test_apply_leave_confirmation_shows_accurate_working_day_preview(authe
     apply_result = json.loads(tool_msgs[0]["content"])
 
     try:
-        assert len(captured_questions) == 1
+        # Two questions, not one. The leave's confirmation and the calendar
+        # offer were once a single combined yes; that tied two writes to two
+        # different systems to one answer, and let the question promise a
+        # calendar entry that could still fail (BUG-037).
+        assert len(captured_questions) == 2
         q = captured_questions[0]
         assert f"{expected_days:g} working day" in q
         assert "WFH" in q
@@ -555,10 +626,9 @@ async def test_apply_leave_confirmation_shows_accurate_working_day_preview(authe
         assert start_str not in q  # no raw ISO leaking into user-facing text
         assert "covering year-end" in q
         assert "Confirm? (yes/no)" in q
-        # One question covers both writes: the leave and the all-day calendar
-        # event that mirrors it. The event is named here, before either
-        # happens, because this yes is the only consent either of them gets.
-        assert 'Leave: covering year-end' in q
+        # The event is named in its own question, asked only once the leave
+        # is really filed - so nothing is promised before it can be delivered.
+        assert 'Leave: covering year-end' in captured_questions[1]
 
         # The submission really happened...
         assert apply_result["ok"] is True
@@ -824,7 +894,8 @@ async def test_model_can_recover_by_asking_then_reapplying(authed_page):
     async def answer(question: str) -> str:
         questions.append(question)
         # First question is the model asking for a reason; the second is the
-        # orchestrator's own confirmation gate.
+        # orchestrator's own confirmation gate; the third offers the calendar
+        # entry that goes with the leave once it is filed.
         return "dentist" if len(questions) == 1 else "yes"
 
     script = [
@@ -840,12 +911,15 @@ async def test_model_can_recover_by_asking_then_reapplying(authed_page):
     loop, _ = await make_loop(authed_page, script, ask_user_fn=answer)
     result = await loop.run("apply for casual leave")
 
-    assert len(questions) == 2
+    assert len(questions) == 3
     assert "reason" in questions[0].lower()
     # The confirmation only appears once the request is complete, and it
     # carries the reason the user actually gave.
     assert "dentist" in questions[1]
     assert "Confirm? (yes/no)" in questions[1]
+    # The calendar entry is a separate decision, asked after the leave is
+    # filed rather than promised alongside it (BUG-037).
+    assert "calendar" in questions[2].lower()
 
     rows = await browser_tools.read_leave_requests(authed_page)
     created = [r for r in rows if r["start_date"] == start and r["status"] == "pending"]
@@ -939,7 +1013,8 @@ async def test_matching_weekday_reaches_the_confirmation(authed_page):
     loop, _ = await make_loop(authed_page, script, ask_user_fn=record)
     await loop.run("Casual leave, next friday, doctor appointment")
 
-    assert len(asked) == 1
+    # The confirmation, then the separate calendar offer (BUG-037).
+    assert len(asked) == 2
     assert "Friday" in asked[0]
     assert "Confirm? (yes/no)" in asked[0]
 
@@ -1328,10 +1403,15 @@ async def test_every_overlapping_request_is_named_not_just_the_first(authed_page
     one round-trip at a time. All of them must be listed at once."""
     from agent import browser as browser_tools
 
-    first_start = _distinct_weekday(14)
-    second_start = (date.fromisoformat(first_start) + timedelta(days=2)).isoformat()
-    while date.fromisoformat(second_start).weekday() >= 5:
-        second_start = (date.fromisoformat(second_start) + timedelta(days=1)).isoformat()
+    # Both days come from the bookable list rather than being counted off the
+    # calendar by hand. Adding two days and stepping over weekends still lands
+    # on public holidays - with the slot near year-end it picked 31 December,
+    # which the server refuses, leaving `b` with no request_id and the failure
+    # surfacing in this test's own teardown.
+    bookable = _bookable_days()
+    first = date.fromisoformat(_distinct_weekday(14))
+    second = next(day for day in bookable if day > first)
+    first_start, second_start = first.isoformat(), second.isoformat()
 
     a = await browser_tools.apply_leave(
         authed_page, "CASUAL", first_start, first_start, reason="one"
@@ -1493,7 +1573,8 @@ async def test_a_reason_the_user_actually_gave_is_accepted(authed_page):
     loop, _ = await make_loop(authed_page, script, ask_user_fn=record)
     await loop.run("apply annual leave, I have a doctor appointment")
 
-    assert len(asked) == 1
+    # The confirmation, then the separate calendar offer (BUG-037).
+    assert len(asked) == 2
     assert "doctor appointment" in asked[0]
     assert "Confirm? (yes/no)" in asked[0]
 
@@ -1538,9 +1619,11 @@ async def test_asking_the_user_for_a_reason_grounds_the_retry(authed_page):
     loop, _ = await make_loop(authed_page, script, ask_user_fn=answer)
     await loop.run("apply for annual leave")
 
-    assert len(questions) == 2
+    assert len(questions) == 3
     assert "reason" in questions[0].lower()
     assert "dentist" in questions[1]  # the user's own word reaches the confirmation
+    # Third is the calendar offer, asked only once the leave is filed (BUG-037).
+    assert "calendar" in questions[2].lower()
 
     rows = await browser_tools.read_leave_requests(authed_page)
     created = [r for r in rows if r["id"] not in before]
