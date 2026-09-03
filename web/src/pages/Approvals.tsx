@@ -9,12 +9,18 @@ export default function Approvals() {
   const [notes, setNotes] = useState<Record<number, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  // Defaults to the decision queue, which is why a manager comes here. The
+  // page could previously show nothing else at all, so a manager could act on
+  // a request but never look back at one.
+  const [statusFilter, setStatusFilter] = useState("pending");
 
-  const reload = () => api.approvalsQueue().then(setQueue);
+  const reload = (status = statusFilter) =>
+    api.approvalsQueue(status).then(setQueue);
 
   useEffect(() => {
-    reload();
-  }, []);
+    setQueue(null);
+    reload(statusFilter);
+  }, [statusFilter]);
 
   // BUG-016: this used to be `await api.decide(...); reload();` with no
   // try/catch and no banner. A 422 (the request is no longer pending) or a
@@ -40,7 +46,26 @@ export default function Approvals() {
 
   return (
     <div>
-      <h2>Pending approvals</h2>
+      <h2>Team leave</h2>
+
+      {/* The filter is a real control, not a convenience: the agent reads this
+          page through the rendered UI, so a status it cannot select is a status
+          it cannot report on. */}
+      <label className="filter-row">
+        Showing{" "}
+        <select
+          data-testid={testids.approvalStatusFilter}
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+        >
+          <option value="pending">awaiting my decision</option>
+          <option value="active">pending or approved</option>
+          <option value="approved">approved</option>
+          <option value="rejected">rejected</option>
+          <option value="cancelled">cancelled</option>
+          <option value="all">everything</option>
+        </select>
+      </label>
 
       {error && (
         <div className="error-banner" data-testid={testids.approvalError}>
@@ -62,6 +87,7 @@ export default function Approvals() {
             <th>Dates</th>
             <th>Days</th>
             <th>Reason</th>
+            <th>Status</th>
             <th>Note</th>
             <th></th>
           </tr>
@@ -86,6 +112,7 @@ export default function Approvals() {
               </td>
               <td>{r.days_count}</td>
               <td>{r.reason || "—"}</td>
+              <td data-testid={testids.approvalStatus(r.id)}>{r.status}</td>
               <td>
                 <input
                   data-testid={testids.approvalNote(r.id)}
@@ -97,18 +124,29 @@ export default function Approvals() {
                 />
               </td>
               <td>
-                <button data-testid={testids.approvalApprove(r.id)} onClick={() => decide(r.id, true)}>
-                  Approve
-                </button>
-                <button data-testid={testids.approvalReject(r.id)} onClick={() => decide(r.id, false)}>
-                  Reject
-                </button>
+                {/* Only a pending request can be decided. Rendering the
+                    buttons on a settled one would offer an action the API
+                    answers with 422. */}
+                {r.status === "pending" && (
+                  <>
+                    <button data-testid={testids.approvalApprove(r.id)} onClick={() => decide(r.id, true)}>
+                      Approve
+                    </button>
+                    <button data-testid={testids.approvalReject(r.id)} onClick={() => decide(r.id, false)}>
+                      Reject
+                    </button>
+                  </>
+                )}
               </td>
             </tr>
           ))}
           {queue?.length === 0 && (
             <tr>
-              <td colSpan={8}>Nothing pending.</td>
+              <td colSpan={9} data-testid={testids.approvalEmpty}>
+                {statusFilter === "pending"
+                  ? "Nothing awaiting your decision."
+                  : "No requests match that filter."}
+              </td>
             </tr>
           )}
         </tbody>

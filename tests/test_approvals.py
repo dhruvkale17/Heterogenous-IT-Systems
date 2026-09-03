@@ -1,6 +1,6 @@
 """Manager approvals: the browser verbs, and the gates around them.
 
-Two levels are covered here. The first half drives `read_pending_approvals`
+Two levels are covered here. The first half drives `read_team_leave_requests`
 and `decide_leave` against the live app with no LLM involved - if those fail,
 the tools are broken and no prompt work will help. The second half scripts a
 fake LLM through `AgentLoop` to prove the gates hold: a decision on someone
@@ -259,10 +259,10 @@ async def make_loop(page, script, ask_user_fn=None, role="manager", name="Maya R
 
 
 @pytest.mark.asyncio
-async def test_read_pending_approvals_lists_a_reports_request(manager_page):
+async def test_read_team_leave_requests_lists_a_reports_request(manager_page):
     request_id, day = _create_pending_for_bob(1)
     try:
-        rows = await browser_tools.read_pending_approvals(manager_page)
+        rows = await browser_tools.read_team_leave_requests(manager_page)
         match = next((r for r in rows if r["id"] == request_id), None)
         assert match is not None, f"#{request_id} missing from {rows}"
         assert match["employee"] == "Bob Okafor"
@@ -321,7 +321,7 @@ async def test_a_failed_decision_surfaces_in_the_error_banner(manager_page):
     """
     request_id, _ = _create_pending_for_bob(4)
     try:
-        await browser_tools.read_pending_approvals(manager_page)  # queue now on screen
+        await browser_tools.read_team_leave_requests(manager_page)  # queue now on screen
         with _client(EMPLOYEE) as client:
             client.post(f"/api/leaves/{request_id}/cancel")
 
@@ -593,8 +593,8 @@ def test_manager_rules_only_reach_a_managers_prompt():
     employee = build_system_prompt(date.today(), "Bob Okafor", "employee")
     manager = build_system_prompt(date.today(), "Maya Rodriguez", "manager")
 
-    assert "read_pending_approvals" not in employee
-    assert "read_pending_approvals" in manager
+    assert "read_team_leave_requests" not in employee
+    assert "read_team_leave_requests" in manager
     assert "MANAGER'S OWN WORDS" in manager
 
 
@@ -621,3 +621,55 @@ async def test_reject_leave_requires_a_note_in_its_schema():
         assert set(approve.get("required", [])) == {"request_id"}
     finally:
         await client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# The sentence a manager reads before changing someone else's record
+# ---------------------------------------------------------------------------
+
+
+def _confirmation(days, note=None, approve=True):
+    from agent.loop import AgentLoop
+
+    class Bare(AgentLoop):
+        def __init__(self):
+            pass
+
+    row = {
+        "id": 4, "employee": "Alice Chen", "type": "Annual Leave",
+        "start_date": "2026-09-23", "end_date": "2026-09-30",
+        "dates": "23 - 30 September 2026", "days": days,
+    }
+    return Bare()._build_decision_confirmation(row, approve, note)
+
+
+def test_the_day_count_keeps_its_noun():
+    """Live wording, trace 3e8a6dc64981: "Alice Chen's Annual Leave, 6 on
+    Wednesday, 23 to ...". This sentence is the only description of what a
+    manager is about to do to somebody else's record, so a dropped noun is not
+    cosmetic."""
+    assert "6 days on Wednesday" in _confirmation("6")
+    assert ", 6 on " not in _confirmation("6")
+
+
+def test_a_single_day_is_singular():
+    assert "1 day on " in _confirmation("1")
+    assert "1 days" not in _confirmation("1")
+
+
+def test_a_half_day_reads_sensibly():
+    assert "0.5 days on " in _confirmation("0.5")
+
+
+def test_an_unknown_day_count_is_simply_omitted():
+    """Better to say nothing than to invent a number on a confirmation that
+    changes a third party's balance."""
+    text = _confirmation(None)
+    assert "Annual Leave, on Wednesday" in text
+    assert "None" not in text
+
+
+def test_the_employee_is_named_twice_and_the_effect_spelled_out():
+    text = _confirmation("6")
+    assert text.count("Alice Chen") == 2
+    assert "changes Alice Chen's leave record and balance" in text

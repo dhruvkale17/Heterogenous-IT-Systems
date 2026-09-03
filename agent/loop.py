@@ -673,10 +673,11 @@ class AgentLoop:
                         {
                             "role": "user",
                             "content": (
-                                "You must respond with a tool call, not plain text. If you're "
-                                "asking me something, call ask_user with that question so I can "
-                                "reply without losing this conversation. If you're done, call "
-                                "finish with your summary."
+                                "You must respond with a tool call, not plain text. If what you "
+                                "just wrote IS the answer, call finish and put that same text in "
+                                "the summary - do not replace it with a question, and do not "
+                                "shorten it. If you were asking me something, call ask_user with "
+                                "that question so I can reply without losing this conversation."
                             ),
                         }
                     )
@@ -2100,7 +2101,11 @@ class AgentLoop:
         # BUG-013, applied to approvals: never take a confirmation for a
         # decision that cannot happen. The queue is also the only trustworthy
         # source of the request's real details.
-        queue, failure = await self._mcp_list("read_pending_approvals", {}, "approvals")
+        # Explicitly pending: a decision can only be made on a request awaiting
+        # one, so the existence check must not be satisfied by a settled row.
+        queue, failure = await self._mcp_list(
+            "read_team_leave_requests", {"status": "pending"}, "approvals"
+        )
         if failure:
             return failure
         match = next((row for row in queue if row["id"] == request_id), None)
@@ -2195,7 +2200,10 @@ class AgentLoop:
         employee = row.get("employee") or "an employee"
         leave_type = row.get("type") or "leave"
         days = row.get("days")
-        days_text = f"{days} " if days else ""
+        # "6 " alone rendered as "Annual Leave, 6 on Wednesday, 23 to ...".
+        # This sentence is the only description of what a manager is about to
+        # do to someone else's record, so a dropped noun is not cosmetic.
+        days_text = f"{days} day{'' if str(days) == '1' else 's'} " if days else ""
         note_text = f' with the note: "{note}"' if note else " with no note"
         return (
             f"You're about to {'APPROVE' if approve else 'REJECT'} request #{row['id']} — "

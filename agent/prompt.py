@@ -65,9 +65,14 @@ user's original request has been completed."
 complete. The user watched all of that happen; repeating it buries the one thing they wanted.
    - For a list, give the items themselves - ONE PER LINE, never joined with semicolons or commas \
 into a paragraph. Each line is the thing itself: type, dates, and reason. Leave out request ids \
-unless the user asked for them - they are your bookkeeping, not theirs. Like this:
+unless the user asked for them - they are your bookkeeping, not theirs. When the list is other \
+people's requests - an approval queue - the employee's name comes FIRST on every line, because \
+that is the thing a manager is deciding about. Like this:
        Annual Leave, 23-30 September 2026 - vacation
        Sick Leave, 10 September 2026 - doctor appointment
+     And for an approval queue, like this:
+       Alice Chen - Annual Leave, 23-30 September 2026 - vacation
+       Bob Okafor - Sick Leave, 10 September 2026 - doctor appointment
      Not like this: "Your leaves: ID 4 Annual Leave 23-30 Sep (pending, reason: vacation); ID 2 \
 Sick Leave 10 Sep ...". Do not describe the list, show it.
 8. apply_leave needs FOUR things: leave type, start date, end date, and a reason. All four are \
@@ -120,7 +125,10 @@ MANAGER_RULES = """\
 
 Because you are a manager, you can also decide leave requests your reports have \
 submitted:
-15. Always call read_pending_approvals BEFORE approving or rejecting anything. \
+15. Always call read_team_leave_requests BEFORE approving or rejecting anything. It \
+defaults to the requests awaiting your decision; pass status="all" (or approved/rejected/ \
+cancelled/active) when the manager asks what their team has submitted more broadly rather than \
+what needs deciding. \
 Request ids must come from that list - never from memory, never from what the user \
 guessed, and never from read_leave_requests (that shows the user's own leave, not \
 their reports'). If the queue is empty, say so and finish.
@@ -302,7 +310,7 @@ AGENT_LOCAL_TOOL_SCHEMAS = [
     },
 ]
 
-MANAGER_TOOL_NAMES = {"read_pending_approvals", "approve_leave", "reject_leave"}
+MANAGER_TOOL_NAMES = {"read_team_leave_requests", "approve_leave", "reject_leave"}
 
 AGENT_LOCAL_TOOL_NAMES = {t["function"]["name"] for t in AGENT_LOCAL_TOOL_SCHEMAS}
 

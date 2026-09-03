@@ -77,7 +77,10 @@ export const api = {
   cancelLeave: (id: number) =>
     request<LeaveRequestOut>(`/api/leaves/${id}/cancel`, { method: "POST" }),
 
-  approvalsQueue: () => request<LeaveRequestOut[]>("/api/approvals"),
+  approvalsQueue: (status?: string) =>
+    request<LeaveRequestOut[]>(
+      `/api/approvals${status ? `?status=${encodeURIComponent(status)}` : ""}`,
+    ),
   decide: (id: number, approve: boolean, note?: string) =>
     request<LeaveRequestOut>(`/api/approvals/${id}/decide`, {
       method: "POST",

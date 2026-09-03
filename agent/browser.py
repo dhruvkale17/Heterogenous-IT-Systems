@@ -292,6 +292,11 @@ def approval_row(request_id: int) -> str:
     return f"approval-row-{request_id}"
 
 
+# Mirrors web/src/testids.ts. The page's own status control, driven rather than
+# bypassed: the rendered list is what is being read (§5.3).
+APPROVAL_STATUS_FILTER = "approval-status-filter"
+
+
 def approval_approve(request_id: int) -> str:
     return f"approval-approve-{request_id}"
 
@@ -326,7 +331,7 @@ NAV_TESTIDS = {
 # ---------------------------------------------------------------------------
 # The tool verbs. Each drives the real page and returns compact JSON.
 #
-# Nine are available to everyone; read_pending_approvals and decide_leave back
+# Nine are available to everyone; read_team_leave_requests and decide_leave back
 # the three manager-only tools, which prompt.py hands out by role.
 # ---------------------------------------------------------------------------
 class ToolError(Exception):
@@ -629,15 +634,35 @@ async def cancel_leave(page: Page, request_id: int) -> Dict[str, Any]:
     return {"ok": True, "status": "cancelled", "message": (await success.inner_text()).strip()}
 
 
-async def read_pending_approvals(page: Page) -> List[Dict[str, Any]]:
-    """Read the manager's queue of requests awaiting a decision.
+async def read_team_leave_requests(
+    page: Page, status: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Read a manager's reports' leave requests, filtered by status.
 
     Same shape as read_leave_requests, plus the employee the request belongs
     to - a manager deciding someone else's leave needs to know whose it is.
     Only managers can reach this page at all; the nav link is not rendered for
     anyone else and the API refuses the call.
+
+    Defaults to `pending`, which is the decision queue and the reason a manager
+    comes here. It used to be the only thing this could return, at every layer:
+    a manager could act on a request but never look back at one, and "show me
+    the leave my team submitted" had no answer anywhere in the system.
+
+    The filter is driven through the page's own control rather than requested
+    out of band, because the rendered list is the thing being read - asking the
+    API directly would report rows the manager cannot see on screen.
     """
     await _ensure_on(page, "approvals", fresh=True)
+
+    wanted = (status or "pending").strip().lower()
+    select = page.get_by_test_id(APPROVAL_STATUS_FILTER)
+    if await select.count() and (await select.input_value()) != wanted:
+        await select.select_option(wanted)
+        # The list is refetched on change; wait for the new rows rather than
+        # reading whatever the previous filter left on screen.
+        await page.wait_for_load_state("networkidle")
+        await _settle_rows(page, "[data-testid^='approval-row-']")
     rows = []
     trs = page.locator("[data-testid^='approval-row-']")
     count = await trs.count()
@@ -649,11 +674,12 @@ async def read_pending_approvals(page: Page) -> List[Dict[str, Any]]:
         cell_texts = [
             (await cells.nth(j).inner_text()).strip() for j in range(await cells.count())
         ]
-        # id, employee, type, dates, days, reason, note, [actions]
+        # id, employee, type, dates, days, reason, status, note, [actions]
         rows.append(
             {
                 "id": req_id,
                 "employee": cell_texts[1] if len(cell_texts) > 1 else None,
+                "status": cell_texts[6] if len(cell_texts) > 6 else None,
                 "type": cell_texts[2] if len(cell_texts) > 2 else None,
                 "start_date": await tr.get_attribute("data-start"),
                 "end_date": await tr.get_attribute("data-end"),

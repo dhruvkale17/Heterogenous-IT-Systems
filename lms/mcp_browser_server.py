@@ -138,10 +138,18 @@ def build_server(page: Page, name: str = "leave-management-browser") -> MCPServe
     # and the API answers 403.
 
     @server.tool()
-    async def read_pending_approvals() -> dict:
-        """Manager only. Read leave requests awaiting your decision."""
+    async def read_team_leave_requests(status: Optional[str] = None) -> dict:
+        """Manager only. Read your reports' leave requests.
+
+        Defaults to status="pending", which is the queue awaiting your
+        decision. Use "approved", "rejected", "cancelled", "active" (pending
+        or approved) or "all" to look at what your team has submitted more
+        broadly. Every row carries the employee it belongs to."""
         try:
-            return {"ok": True, "approvals": await browser_tools.read_pending_approvals(page)}
+            return {
+                "ok": True,
+                "approvals": await browser_tools.read_team_leave_requests(page, status),
+            }
         except browser_tools.ToolError as exc:
             return _fail(exc)
 

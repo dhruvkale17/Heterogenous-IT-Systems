@@ -50,6 +50,9 @@ export const testids = {
   approvalNote: (id: number) => `approval-note-${id}`,
   approvalSuccess: "approval-success",
   approvalError: "approval-error",
+  approvalStatusFilter: "approval-status-filter",
+  approvalEmpty: "approval-empty",
+  approvalStatus: (id: number) => `approval-status-${id}`,
 
   holidayList: "holiday-list",
   holidayRow: (day: string) => `holiday-row-${day}`,

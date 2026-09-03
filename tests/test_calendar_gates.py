@@ -9,6 +9,7 @@ Nextcloud could not produce a post-Save failure reliably anyway.
 """
 
 import asyncio
+import time
 import json
 import os
 from datetime import date, timedelta
@@ -711,6 +712,28 @@ class _RoutingCalendar:
             f"{self.base_url}/login?redirect_url=%2Fapps%2Fcalendar"
         )
         self.page.grid_visible = False
+        return False
+
+    # The sign-in handshake moved onto NextcloudBrowser so the loop and the
+    # server could share one copy; this stand-in has to keep up with it or it
+    # stops standing in for anything.
+    async def open_login(self):
+        if "/login" not in self.page.url:
+            self.page.url = f"{self.base_url}/login?redirect_url=%2Fapps%2Fcalendar"
+            self.page.grid_visible = False
+
+    async def wait_until_signed_in(self, timeout_seconds):
+        """Poll exactly as the real one does: probe, then notice a completed
+        transition away from the login page and verify Calendar once."""
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if await self.is_signed_in_probe():
+                return True
+            url = self.page.url
+            if "/login" not in url and "/apps/calendar" not in url:
+                if await self.is_signed_in():
+                    return True
+            await asyncio.sleep(0.01)
         return False
 
 

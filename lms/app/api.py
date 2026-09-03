@@ -322,18 +322,60 @@ approvals_router = APIRouter(prefix="/api/approvals", tags=["approvals"])
 
 @approvals_router.get("", response_model=List[LeaveRequestOut])
 def pending_queue(
-    manager: User = Depends(require_manager), session: Session = Depends(get_session)
+    # Aliased, not named `status`: this module imports fastapi.status, and a
+    # parameter of that name shadows it inside the function - which would have
+    # turned the error path below into an AttributeError at the moment it was
+    # needed. The query string the client sends is still ?status=.
+    status_filter: Optional[str] = Query(
+        default="pending",
+        alias="status",
+        description=(
+            "Filter the team's requests. 'pending' (the default) is the decision "
+            "queue; 'active' means pending or approved; 'all' means every request "
+            "this manager's reports have ever submitted."
+        ),
+    ),
+    manager: User = Depends(require_manager),
+    session: Session = Depends(get_session),
 ):
+    """A manager's view of their reports' leave.
+
+    Defaulted to pending because that is the decision queue and the reason this
+    endpoint exists. It used to be the *only* thing it could return, so a
+    manager could act on a request but never look back at one - "show me the
+    leave my team submitted" had no answer anywhere in the system, at any
+    layer.
+
+    Scoped to direct reports either way. Widening the status filter must not
+    widen whose records a manager can see.
+    """
     reports = session.exec(select(User).where(User.manager_id == manager.id)).all()
     report_ids = [r.id for r in reports]
     if not report_ids:
         return []
 
+    wanted = (status_filter or "pending").strip().lower()
+    if wanted == "all":
+        statuses = list(LeaveStatus)
+    elif wanted == "active":
+        statuses = [LeaveStatus.pending, LeaveStatus.approved]
+    else:
+        try:
+            statuses = [LeaveStatus(wanted)]
+        except ValueError:
+            # Loudly, not as an empty queue: an unusable filter that silently
+            # matched nothing would read as "your team has no leave" (BUG-026).
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                f"Unknown status '{status_filter}'. Use pending, approved, rejected, "
+                "cancelled, active or all.",
+            )
+
     rows = session.exec(
         select(LeaveRequest)
         .where(
             LeaveRequest.user_id.in_(report_ids),
-            LeaveRequest.status == LeaveStatus.pending,
+            LeaveRequest.status.in_(statuses),
         )
         .order_by(LeaveRequest.start_date)
     ).all()
